@@ -1548,18 +1548,37 @@ fn reads_another_programs_wine_prefix() {
 }
 
 #[test]
-fn limits_frames_to_the_display_unless_the_user_chose_a_limit() {
+fn paces_frames_to_the_display_unless_the_user_chose_a_limit() {
     let mac = FakeMac::new();
     let game = game_dir(mac.steam()).join("JustCause3.exe");
     let start = || fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
+    let pacer = mac.home.join(LAUNCHER_TOOL).join("pacer.dylib");
+    // Bridgeplay's limit, and the libraries Bridgeplay adds to the game.
     let limit = |launch: Launch| {
-        launch
-            .with_frame_limit()
-            .env
-            .get(OsStr::new("BRIDGEPLAY_FPS_LIMIT"))
-            .cloned()
+        let launch = launch.with_frame_pacer();
+        let get = |name: &str| launch.env.get(OsStr::new(name)).cloned();
+        (
+            get("BRIDGEPLAY_FPS_LIMIT"),
+            get("STEAM_DYLD_INSERT_LIBRARIES"),
+        )
     };
-    assert_eq!(limit(start()), Some("display".into()));
+    let paced = (None, Some(pacer.clone().into_os_string()));
+    assert_eq!(limit(start()), paced);
+    // It's a real library, for both kinds of Mac.
+    let saved = fs::read(&pacer).unwrap();
+    assert_eq!(&saved[..4], &[0xca, 0xfe, 0xba, 0xbe]);
+    // After Steam's own overlay, which is kept.
+    let mut overlay = start();
+    overlay.env.insert(
+        "STEAM_DYLD_INSERT_LIBRARIES".into(),
+        "/steam/a.dylib:/steam/b.dylib".into(),
+    );
+    let with_overlay = format!("/steam/a.dylib:/steam/b.dylib:{}", pacer.display());
+    assert_eq!(limit(overlay), (None, Some(with_overlay.into())));
+    // An older or damaged copy is replaced.
+    write(&pacer, "old");
+    assert_eq!(limit(start()), paced);
+    assert_eq!(fs::read(&pacer).unwrap(), saved);
 
     // A limit the user chose in Steam's launch options, or turning it off.
     for name in [
@@ -1572,7 +1591,7 @@ fn limits_frames_to_the_display_unless_the_user_chose_a_limit() {
         chosen.env.insert(name.into(), "1".into());
         // Only the first is the name this would set.
         let kept = (name == "BRIDGEPLAY_FPS_LIMIT").then(|| OsString::from("1"));
-        assert_eq!(limit(chosen), kept, "{name}");
+        assert_eq!(limit(chosen), (kept, None), "{name}");
     }
 
     // Or in Bridgeplay's files, by either name.
@@ -1586,7 +1605,7 @@ fn limits_frames_to_the_display_unless_the_user_chose_a_limit() {
         "BRIDGEPLAY_FPS_LIMIT_OFF=0",
     ] {
         write(&fixes, &format!("RETINA=1\n{line}\n"));
-        assert_eq!(limit(start()), None, "{line}");
+        assert_eq!(limit(start()), (None, None), "{line}");
     }
     // Bridgeplay ignores these lines, so the game would have no limit.
     for line in [
@@ -1602,22 +1621,82 @@ fn limits_frames_to_the_display_unless_the_user_chose_a_limit() {
         "FPS_LIMIT_OFF=yes",
     ] {
         write(&fixes, &format!("RETINA=1\n{line}\n"));
-        assert_eq!(limit(start()), Some("display".into()), "{line}");
+        assert_eq!(limit(start()), paced, "{line}");
     }
     let defaults = mac.paths.bridgeplay_data.join("gamefixes/default.conf");
     fs::remove_file(&fixes).unwrap();
     write(&defaults, "FPS_LIMIT=60\n");
-    assert_eq!(limit(start()), None);
+    assert_eq!(limit(start()), (None, None));
     // Other settings in those files don't count.
     write(&defaults, "FPS_LIMIT_SOMETHING=1\nVSYNC=1\n");
-    assert_eq!(limit(start()), Some("display".into()));
+    assert_eq!(limit(start()), paced);
+    fs::remove_file(&defaults).unwrap();
 
-    // Other games that use this launcher keep their own frame rate.
+    // Frame generation keeps Bridgeplay's limit, whether it's turned on in the
+    // launch options or Bridgeplay's files.
+    let display = (Some(OsString::from("display")), None);
+    for (name, value, expected) in [
+        ("BRIDGEPLAY_FRAMEGEN", "1", &display),
+        ("NOTPROTON_FRAMEGEN", "adaptive", &display),
+        ("BRIDGEPLAY_FRAMEGEN", "0", &paced),
+        ("NOTPROTON_FRAMEGEN", "Off", &paced),
+    ] {
+        let mut chosen = start();
+        chosen.env.insert(name.into(), value.into());
+        assert_eq!(&limit(chosen), expected, "{name}={value}");
+    }
+    for (line, expected) in [
+        ("FRAMEGEN=2", &display),
+        ("BRIDGEPLAY_FRAMEGEN=adaptive", &display),
+        ("FRAMEGEN=0", &paced),
+        ("FRAMEGEN=4", &paced),
+    ] {
+        write(&fixes, &format!("{line}\n"));
+        assert_eq!(&limit(start()), expected, "{line}");
+    }
+    fs::remove_file(&fixes).unwrap();
+
+    // If the pacer can't be saved, Bridgeplay's limit is used.
+    fs::remove_file(&pacer).unwrap();
+    let tool = mac.home.join(LAUNCHER_TOOL);
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o555)).unwrap();
+    let unsaved = limit(start());
+    fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(unsaved, display);
+    assert!(!pacer.exists());
+
+    // Steam's install check, and other games that use this launcher, are left
+    // alone.
+    let check = [
+        Path::new("run"),
+        Path::new("/legacycompat/iscriptevaluator.exe"),
+    ];
+    assert_eq!(limit(fake_launch(&mac, &check)), (None, None));
     let mut other = start();
     other
         .env
         .insert("STEAM_COMPAT_APP_ID".into(), "1234".into());
-    assert_eq!(limit(other), None);
+    assert_eq!(limit(other), (None, None));
+}
+
+#[test]
+fn bridgeplays_frame_limit_keeps_the_users_choice() {
+    let mac = FakeMac::new();
+    let game = game_dir(mac.steam()).join("JustCause3.exe");
+    let start = || fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
+    let limit = |launch: Launch| {
+        launch
+            .with_frame_limit()
+            .env
+            .get(OsStr::new("BRIDGEPLAY_FPS_LIMIT"))
+            .cloned()
+    };
+    assert_eq!(limit(start()), Some("display".into()));
+    let mut chosen = start();
+    chosen
+        .env
+        .insert("NOTPROTON_FPS_LIMIT_OFF".into(), "1".into());
+    assert_eq!(limit(chosen), None);
 }
 
 #[test]

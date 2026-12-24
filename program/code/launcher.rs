@@ -39,6 +39,9 @@ const SAVE: &str = r#"  (umask 077; for item in HOME="$HOME" USER="$USER" LOGNAM
   done > "$JUSTONMAC_RECORD") || true
 "#;
 
+/// The frame pacer, code/pacer.m, which build.rs builds.
+const PACER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/pacer.dylib"));
+
 static STOP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn stop_requested(_: c_int) {
@@ -83,7 +86,7 @@ pub fn main(tool: &Path) -> Result<i32> {
         args: env::args_os().skip(1).collect(),
         env: env::vars_os().collect(),
     };
-    launch.with_vsync_off().with_frame_limit().run()
+    launch.with_vsync_off().with_frame_pacer().run()
 }
 
 pub struct Launch {
@@ -119,29 +122,97 @@ impl Launch {
 
     /// With VSync off, the game draws frames faster than the display can show
     /// them, and each extra frame costs as much CPU as one that's shown. On
-    /// High, the game drew about 220 FPS on a 120 Hz display. Bridgeplay's
-    /// frame limit holds it to the display's refresh rate, which cut the
-    /// game's CPU use in its opening by about 40%. The overlay that does this
-    /// is already loaded for Steam's own overlay. This keeps any frame limit
-    /// the user chose for Bridgeplay, including turning it off.
+    /// High, the game drew about 220 FPS on a 120 Hz display. Holding it to the
+    /// display's refresh rate cut its CPU use in the opening by about 40%.
+    ///
+    /// Bridgeplay's own frame limit does that by turning display sync back on,
+    /// so a frame that's slightly late waits for the next refresh: at 120 Hz, a
+    /// 9 ms frame shows as a 16.7 ms one. justOnMac's frame pacer waits for
+    /// each frame's slot instead, so a late frame shows as soon as it's ready.
+    /// In the opening battle, that raised the 1% low FPS from about 80 to
+    /// about 100 at the same CPU use.
+    ///
+    /// This keeps any frame limit or frame generation the user chose for
+    /// Bridgeplay, including turning the limit off. If the pacer can't be
+    /// saved, Bridgeplay's limit is used instead.
+    pub fn with_frame_pacer(mut self) -> Self {
+        let limits: [Setting; 2] = [("FPS_LIMIT", is_frame_limit), ("FPS_LIMIT_OFF", is_switch)];
+        let starts_game = self
+            .args
+            .first()
+            .is_some_and(|verb| verb == "waitforexitandrun");
+        if !self.is_this_game() || !starts_game || self.user_chose(&limits) {
+            return self;
+        }
+        // Frame generation makes its own frames between the game's, so it
+        // keeps Bridgeplay's limit, as before.
+        let frame_generation = ["BRIDGEPLAY_FRAMEGEN", "NOTPROTON_FRAMEGEN"]
+            .iter()
+            .any(|name| self.var(name).is_some_and(|value| !is_off(value)))
+            || self.in_fixes(&[("FRAMEGEN", is_frame_generation)]);
+        let pacer = (!frame_generation).then(|| self.save_pacer()).flatten();
+        let Some(pacer) = pacer else {
+            return self.with_frame_limit();
+        };
+        // Bridgeplay loads these after its own overlay, in the game's process.
+        let name = OsString::from("STEAM_DYLD_INSERT_LIBRARIES");
+        let mut libraries = self.env.remove(&name).unwrap_or_default();
+        if !libraries.is_empty() {
+            libraries.push(":");
+        }
+        libraries.push(pacer);
+        self.env.insert(name, libraries);
+        self
+    }
+
+    /// Bridgeplay's frame limit, held to the display's refresh rate. This
+    /// keeps any frame limit the user chose for Bridgeplay, including turning
+    /// it off.
     pub fn with_frame_limit(self) -> Self {
         let settings: [Setting; 2] = [("FPS_LIMIT", is_frame_limit), ("FPS_LIMIT_OFF", is_switch)];
         self.with_default(&settings, "FPS_LIMIT", "display")
     }
 
-    /// Sets Bridgeplay's `BRIDGEPLAY_<name>` for this game, unless the user
-    /// set any of `settings` in Steam's launch options, with the BRIDGEPLAY_
-    /// or NOTPROTON_ prefix, or in Bridgeplay's per-game files in a way that
-    /// Bridgeplay accepts. Each setting comes with the values Bridgeplay
-    /// accepts for it there.
-    fn with_default(mut self, settings: &[Setting], name: &str, value: &str) -> Self {
+    /// Saves the frame pacer next to this program, if it isn't there already.
+    /// A new file replaces the old one, so a game that's using it is fine.
+    fn save_pacer(&self) -> Option<PathBuf> {
+        let path = self.tool.join("pacer.dylib");
+        if fs::read(&path).is_ok_and(|saved| saved == PACER) {
+            return Some(path);
+        }
+        let partial = self
+            .tool
+            .join(format!("pacer.dylib.{}", std::process::id()));
+        let saved = fs::write(&partial, PACER).and_then(|()| fs::rename(&partial, &path));
+        if saved.is_err() {
+            let _ = fs::remove_file(&partial);
+            return None;
+        }
+        Some(path)
+    }
+
+    fn is_this_game(&self) -> bool {
+        self.var("STEAM_COMPAT_APP_ID") == Some(OsStr::new(GAME_ID))
+    }
+
+    /// Whether the user set any of `settings` in Steam's launch options, with
+    /// the BRIDGEPLAY_ or NOTPROTON_ prefix, or in Bridgeplay's per-game files
+    /// in a way that Bridgeplay accepts. Each setting comes with the values
+    /// Bridgeplay accepts for it there.
+    fn user_chose(&self, settings: &[Setting]) -> bool {
         let chosen = settings.iter().any(|(setting, _)| {
             ["BRIDGEPLAY_", "NOTPROTON_"].iter().any(|prefix| {
                 self.env
                     .contains_key(OsStr::new(&format!("{prefix}{setting}")))
             })
         });
-        let in_fixes = ["gamefixes-default", "gamefixes"].iter().any(|folder| {
+        chosen || self.in_fixes(settings)
+    }
+
+    /// Whether Bridgeplay's per-game files set any of `settings` to a value
+    /// that Bridgeplay accepts for it.
+    fn in_fixes(&self, settings: &[Setting]) -> bool {
+        ["gamefixes-default", "gamefixes"].iter().any(|folder| {
             ["default.conf".into(), format!("{GAME_ID}.conf")]
                 .iter()
                 .any(|file| {
@@ -154,9 +225,13 @@ impl Launch {
                         })
                     })
                 })
-        });
-        let is_game = self.var("STEAM_COMPAT_APP_ID") == Some(OsStr::new(GAME_ID));
-        if is_game && !chosen && !in_fixes {
+        })
+    }
+
+    /// Sets Bridgeplay's `BRIDGEPLAY_<name>` for this game, unless the user
+    /// chose any of `settings`.
+    fn with_default(mut self, settings: &[Setting], name: &str, value: &str) -> Self {
+        if self.is_this_game() && !self.user_chose(settings) {
             self.env
                 .insert(format!("BRIDGEPLAY_{name}").into(), value.into());
         }
@@ -728,7 +803,7 @@ pub fn fix_setting(line: &str) -> Option<(&str, &str)> {
         && !value.contains("$(")
         && !value.chars().any(char::is_control);
     let key = match key.strip_prefix("BRIDGEPLAY_") {
-        Some(short @ ("VSYNC" | "FPS_LIMIT" | "FPS_LIMIT_OFF")) => short,
+        Some(short @ ("VSYNC" | "FPS_LIMIT" | "FPS_LIMIT_OFF" | "FRAMEGEN")) => short,
         _ => key,
     };
     (key_is_valid && value_is_valid).then_some((key, value))
@@ -737,6 +812,17 @@ pub fn fix_setting(line: &str) -> Option<(&str, &str)> {
 /// 0 or 1, as Bridgeplay's files take for VSYNC and FPS_LIMIT_OFF.
 fn is_switch(value: &str) -> bool {
     matches!(value, "0" | "1")
+}
+
+/// Frame generation turned on in Bridgeplay's files: 1, 2, 3 or adaptive.
+fn is_frame_generation(value: &str) -> bool {
+    matches!(value, "1" | "2" | "3" | "adaptive")
+}
+
+/// Off, as Bridgeplay reads a launch option: 0, off, false or no, in any case.
+fn is_off(value: &OsStr) -> bool {
+    let value = value.to_string_lossy().to_ascii_lowercase();
+    matches!(value.as_str(), "0" | "off" | "false" | "no")
 }
 
 /// Bridgeplay's frame limits: 0 (none), display, half, or 10 to 360 FPS.
