@@ -38,7 +38,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-15 # Apple Silicon
+    runs-on: blacksmith-6vcpu-macos-15 # Apple Silicon
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,7 +95,7 @@ jobs:
   publish:
     if: github.event_name == 'push'
     needs: build
-    runs-on: ubuntu-latest
+    runs-on: blacksmith-4vcpu-ubuntu-2404
     timeout-minutes: 10
     permissions:
       contents: write # To publish the release
