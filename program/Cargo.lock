@@ -16,7 +16,7 @@ checksum = "9547879431a90e352a35863a54416d92898a787b9af09e6ae2e09a96bd78be80"
 
 [[package]]
 name = "just-on-mac"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "ct-codecs",
  "ed25519-compact",
