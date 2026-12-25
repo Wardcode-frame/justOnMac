@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::Read;
+use std::io::{BufReader, Read};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
@@ -15,7 +15,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 
 use just_on_mac::launcher::{
-    Launch, block_loader_links, drew_after, environment, parse, tool_folder, volume_id, vsync_value,
+    Launch, block_loader_links, drew_after, environment, parse, settings_lines, tool_folder,
+    volume_id, vsync_value,
 };
 use just_on_mac::*;
 
@@ -2028,6 +2029,30 @@ fn uses_the_saved_command_only_if_nothing_has_changed() {
     let settings = mac.paths.bridgeplay_data.join("gamefixes/225540.conf");
     write(&settings, "BACKEND=dxmt");
     assert_eq!(launch.matching(&saved), None);
+    fs::remove_file(&settings).unwrap();
+
+    // Bridgeplay ignores a sidebar file that's a link, and only ignores a
+    // large per-game file if it isn't one. So swapping one for a link to the
+    // same file matters, both ways.
+    let limit = "BRIDGEPLAY_FPS_LIMIT=60\n";
+    let large = format!("{limit}{}", "#".repeat(65536));
+    for (file, text) in [(&picks, limit), (&settings, &large)] {
+        let moved = mac.home.join("moved.conf");
+        write(file, text);
+        let with_file = save_command(&launch, &command);
+        assert!(launch.matching(&with_file).is_some());
+        fs::rename(file, &moved).unwrap();
+        symlink(&moved, file).unwrap();
+        assert_eq!(fs::read_to_string(file).unwrap(), text);
+        assert_eq!(launch.matching(&with_file), None, "{}", file.display());
+
+        let with_link = save_command(&launch, &command);
+        assert!(launch.matching(&with_link).is_some());
+        fs::rename(&moved, file).unwrap();
+        assert_eq!(launch.matching(&with_link), None, "{}", file.display());
+        assert!(launch.matching(&with_file).is_some());
+        fs::remove_file(file).unwrap();
+    }
 }
 
 #[test]
@@ -2317,7 +2342,24 @@ fn paces_frames_to_the_display_unless_the_user_chose_a_limit() {
     let pacer = mac.home.join(LAUNCHER_TOOL).join("pacer.dylib");
     // Bridgeplay's limit, and the libraries Bridgeplay adds to the game.
     let limit = |launch: Launch| {
+        let before = launch.env.clone();
         let launch = launch.with_frame_pacer();
+        // Everything Steam and the user set is kept. Only the libraries can
+        // be added to.
+        for (name, value) in &before {
+            let after = launch.env[name].to_str().unwrap();
+            let value = value.to_str().unwrap();
+            if name == "STEAM_DYLD_INSERT_LIBRARIES" {
+                assert!(after.starts_with(value), "{after}");
+            } else {
+                assert_eq!(after, value, "{name:?}");
+            }
+        }
+        let added = launch.env.keys().filter(|name| !before.contains_key(*name));
+        let expected = ["BRIDGEPLAY_FPS_LIMIT", "STEAM_DYLD_INSERT_LIBRARIES"];
+        for name in added {
+            assert!(expected.iter().any(|known| name == known), "{name:?}");
+        }
         let get = |name: &str| launch.env.get(OsStr::new(name)).cloned();
         (
             get("BRIDGEPLAY_FPS_LIMIT"),
@@ -2499,7 +2541,25 @@ fn paces_frames_to_the_display_unless_the_user_chose_a_limit() {
     fs::write(&linked, b"# caf\xe9\nFPS_LIMIT=60\n").unwrap();
     symlink(&linked, &fixes).unwrap();
     assert_eq!(limit(start()), (None, None));
+    // It only checks the link's own size, so it reads all of a larger file.
+    let filler = "x".repeat(8 * 1024 * 1024);
+    write(&linked, &format!("{filler}\nFPS_LIMIT=60\n{filler}\n"));
+    assert_eq!(limit(start()), (None, None));
+    write(&linked, &format!("{filler}FPS_LIMIT=60\n{filler}\n"));
+    assert_eq!(limit(start()), paced);
     fs::remove_file(&fixes).unwrap();
+    // It ignores files it can't read, whatever they say.
+    let hide = |path: &Path| {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(fs::read(path).is_err());
+    };
+    for line in ["FPS_LIMIT=60", "FRAMEGEN=2", "SUSTAINED=1"] {
+        write(&fixes, line);
+        assert_ne!(limit(start()), paced, "{line}");
+        hide(&fixes);
+        assert_eq!(limit(start()), paced, "{line}");
+        fs::remove_file(&fixes).unwrap();
+    }
     // It skips anything else, such as a pipe, which would never finish.
     let made = Command::new("/usr/bin/mkfifo").arg(&fixes).status();
     assert!(made.unwrap().success());
@@ -2525,6 +2585,10 @@ fn paces_frames_to_the_display_unless_the_user_chose_a_limit() {
     write(&quick, &padded("BRIDGEPLAY_FPS_LIMIT=60", 4096));
     assert_eq!(limit(start()), (None, None));
     write(&quick, &padded("BRIDGEPLAY_FPS_LIMIT=60", 4097));
+    assert_eq!(limit(start()), paced);
+    // Or if it can't be read.
+    write(&quick, "BRIDGEPLAY_FPS_LIMIT=60\n");
+    hide(&quick);
     assert_eq!(limit(start()), paced);
     fs::remove_file(&quick).unwrap();
     write(&linked, "BRIDGEPLAY_FPS_LIMIT=60\n");
@@ -2553,6 +2617,102 @@ fn paces_frames_to_the_display_unless_the_user_chose_a_limit() {
         .env
         .insert("STEAM_COMPAT_APP_ID".into(), "1234".into());
     assert_eq!(limit(other), (None, None));
+}
+
+#[test]
+fn bridgeplay_gets_the_users_settings_unchanged() {
+    let mac = FakeMac::new();
+    let game = game_dir(mac.steam()).join("JustCause3.exe");
+    let start = || fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
+    let script = format!(
+        "env | grep -E '^(BRIDGEPLAY|NOTPROTON)_' | sort > \"$STEAM_COMPAT_DATA_PATH/settings\"
+        {FAKE_BRIDGEPLAY}"
+    );
+    write_script(&start().bridgeplay.join("run"), &script);
+    let settings = mac.steam().join("steamapps/compatdata/225540/settings");
+
+    let display = "BRIDGEPLAY_FPS_LIMIT=display";
+    for (chosen, added) in [
+        (vec![], None),
+        (vec!["BRIDGEPLAY_VSYNC=0"], None),
+        (vec!["BRIDGEPLAY_VSYNC=1"], None),
+        (vec!["NOTPROTON_VSYNC=1"], None),
+        (vec!["BRIDGEPLAY_VSYNC="], None),
+        (vec!["BRIDGEPLAY_VSYNC=1", "NOTPROTON_VSYNC=0"], None),
+        (vec!["BRIDGEPLAY_FPS_LIMIT=60", "BRIDGEPLAY_VSYNC=1"], None),
+        (vec!["BRIDGEPLAY_FPS_LIMIT="], None),
+        (vec!["NOTPROTON_FPS_LIMIT=90"], None),
+        (vec!["BRIDGEPLAY_FPS_LIMIT_OFF=1"], None),
+        (vec!["BRIDGEPLAY_FRAMEGEN=Off"], None),
+        (vec!["BRIDGEPLAY_FRAMEGEN=2", "NOTPROTON_FRAMEGEN="], None),
+        (
+            vec!["BRIDGEPLAY_FPS_LIMIT=60", "BRIDGEPLAY_FRAMEGEN=2"],
+            None,
+        ),
+        // Bridgeplay's limit is added next to these.
+        (
+            vec!["BRIDGEPLAY_FRAMEGEN=2", "BRIDGEPLAY_VSYNC=1"],
+            Some(display),
+        ),
+        (
+            vec!["NOTPROTON_FRAMEGEN=adaptive", "NOTPROTON_VSYNC=0"],
+            Some(display),
+        ),
+        (
+            vec!["BRIDGEPLAY_SUSTAINED=1", "BRIDGEPLAY_VSYNC=1"],
+            Some(display),
+        ),
+    ] {
+        let mut launch = start();
+        for option in &chosen {
+            let (name, value) = option.split_once('=').unwrap();
+            launch.env.insert(name.into(), value.into());
+        }
+        assert_eq!(launch.with_frame_pacer().run().unwrap(), 0);
+        let mut expected = chosen.clone();
+        expected.extend(added);
+        expected.sort_unstable();
+        let passed = fs::read_to_string(&settings).unwrap();
+        let mut passed: Vec<_> = passed.lines().collect();
+        passed.sort_unstable();
+        assert_eq!(passed, expected);
+    }
+}
+
+#[test]
+fn reads_settings_files_a_line_at_a_time() {
+    let read = |text: &[u8]| {
+        let mut lines = Vec::new();
+        // A tiny buffer, so lines are split across reads.
+        settings_lines(BufReader::with_capacity(3, text), |line| {
+            lines.push(line.to_string());
+        });
+        lines
+    };
+    assert_eq!(read(b""), [""; 0]);
+    assert_eq!(
+        read(b"A=1\n\n \t\n\x0b B=2 3 \r\nC=4"),
+        ["A=1", "B=2 3", "C=4"]
+    );
+    // Bridgeplay's shell drops the rest of a line after a NUL.
+    assert_eq!(read(b"A=1\0 junk\n\0B=2\nC=3"), ["A=1", "C=3"]);
+    assert_eq!(read(b"A=\xe9\nB=2"), ["A=\u{fffd}", "B=2"]);
+    // Lines that are too long are skipped. Spaces around a line don't count.
+    let long = "x".repeat(4096);
+    let spaces = " ".repeat(10_000);
+    assert_eq!(read(format!("{long}\nA=1").as_bytes()), [&long, "A=1"]);
+    assert_eq!(read(format!("{long}x\nA=1").as_bytes()), ["A=1"]);
+    let padded = format!("{spaces}A=1{spaces}\nA=1{spaces}2\nB=2");
+    assert_eq!(read(padded.as_bytes()), ["A=1", "B=2"]);
+
+    // A line that never ends is read without keeping it.
+    let endless = std::io::repeat(b'x').take(64 * 1024 * 1024);
+    let end = &b"\nA=1\n"[..];
+    let mut lines = Vec::new();
+    settings_lines(BufReader::new(endless.chain(end)), |line| {
+        lines.push(line.to_string());
+    });
+    assert_eq!(lines, ["A=1"]);
 }
 
 /// Runs the pacer's own code with a simulated game, display and clock. The

@@ -12,7 +12,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{CString, OsStr, OsString, c_char, c_int, c_void};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::os::fd::AsRawFd;
 use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -164,10 +164,27 @@ pub struct Launch {
 
 /// A Bridgeplay setting, and whether a value is one Bridgeplay's per-game
 /// files accept for it.
-type Setting<'a> = (&'a str, fn(&str) -> bool);
+type Setting = (&'static str, fn(&str) -> bool);
 
 /// The settings that choose a frame limit, or turn it off.
 const FRAME_LIMITS: [Setting; 2] = [("FPS_LIMIT", is_frame_limit), ("FPS_LIMIT_OFF", is_switch)];
+
+/// The other settings that affect how this limits frames.
+const FRAME_GENERATION: Setting = ("FRAMEGEN", is_frame_generation_setting);
+const SUSTAINED: Setting = ("SUSTAINED", is_switch);
+
+/// The longest line this keeps from a settings file. Bridgeplay rejects values
+/// over 1024 characters, so a longer line can't hold a setting it accepts.
+const LONGEST_LINE: usize = 4096;
+
+/// What Bridgeplay's settings files choose, from reading each of them once.
+#[derive(Default)]
+struct FileSettings {
+    /// The value Bridgeplay's per-game files give each setting.
+    fixes: BTreeMap<&'static str, String>,
+    /// Whether a pick in Bridgeplay's in-game sidebar sets a frame limit.
+    sidebar_limit: bool,
+}
 
 /// The final command Bridgeplay used to start the game.
 #[derive(Debug, PartialEq)]
@@ -211,23 +228,27 @@ impl Launch {
             .args
             .first()
             .is_some_and(|verb| verb == "waitforexitandrun");
-        if !self.is_this_game() || !starts_game || self.user_chose(&FRAME_LIMITS) {
+        if !self.is_this_game() || !starts_game {
+            return self;
+        }
+        let files = self.file_settings();
+        if self.user_chose_limit(&files) {
             return self;
         }
         // Frame generation makes its own frames between the game's.
         let frame_generation = self
-            .chosen_value(("FRAMEGEN", is_frame_generation_setting))
+            .chosen_value(FRAME_GENERATION, &files)
             .is_some_and(|value| !is_off(OsStr::new(&value)));
         // Sustained performance lowers Bridgeplay's limit while the Mac runs
         // hot, even if no limit is set. Only exactly 1 turns it on.
         let sustained = self
-            .chosen_value(("SUSTAINED", is_switch))
+            .chosen_value(SUSTAINED, &files)
             .is_some_and(|value| value == "1");
         let pacer = (!frame_generation && !sustained)
             .then(|| self.save_pacer())
             .flatten();
         let Some(pacer) = pacer else {
-            return self.with_frame_limit();
+            return self.with_display_limit();
         };
         // Bridgeplay loads these after its own overlay, in the game's process.
         let name = OsString::from("STEAM_DYLD_INSERT_LIBRARIES");
@@ -243,11 +264,16 @@ impl Launch {
     /// Bridgeplay's frame limit, held to the display's refresh rate. This
     /// keeps any frame limit the user chose for Bridgeplay, including turning
     /// it off.
-    pub fn with_frame_limit(mut self) -> Self {
-        if self.is_this_game() && !self.user_chose(&FRAME_LIMITS) {
-            self.env
-                .insert("BRIDGEPLAY_FPS_LIMIT".into(), "display".into());
+    pub fn with_frame_limit(self) -> Self {
+        if self.is_this_game() && !self.user_chose_limit(&self.file_settings()) {
+            return self.with_display_limit();
         }
+        self
+    }
+
+    fn with_display_limit(mut self) -> Self {
+        self.env
+            .insert("BRIDGEPLAY_FPS_LIMIT".into(), "display".into());
         self
     }
 
@@ -273,91 +299,89 @@ impl Launch {
         self.var("STEAM_COMPAT_APP_ID") == Some(OsStr::new(GAME_ID))
     }
 
-    /// Whether the user set any of `settings` in Steam's launch options, with
-    /// the BRIDGEPLAY_ or NOTPROTON_ prefix, or in Bridgeplay's per-game files
-    /// in a way that Bridgeplay accepts. Each setting comes with the values
-    /// Bridgeplay accepts for it there.
-    fn user_chose(&self, settings: &[Setting]) -> bool {
-        let chosen = settings.iter().any(|(setting, _)| {
-            ["BRIDGEPLAY_", "NOTPROTON_"].iter().any(|prefix| {
-                self.env
-                    .contains_key(OsStr::new(&format!("{prefix}{setting}")))
+    /// Whether the user chose a frame limit, or turned it off, in Steam's
+    /// launch options, with the BRIDGEPLAY_ or NOTPROTON_ prefix, or in
+    /// Bridgeplay's settings files in a way that Bridgeplay accepts.
+    fn user_chose_limit(&self, files: &FileSettings) -> bool {
+        files.sidebar_limit
+            || FRAME_LIMITS.iter().any(|&(setting, _)| {
+                files.fixes.contains_key(setting) || self.launch_option(setting).is_some()
             })
-        });
-        chosen
-            || settings
-                .iter()
-                .any(|&setting| self.fix_value(setting).is_some())
-            || self.in_quick_settings(settings)
     }
 
-    /// Whether a pick in Bridgeplay's in-game sidebar that Steam hasn't moved
-    /// to the launch options yet sets any of `settings`. Bridgeplay applies it
-    /// at the next start, and reads only these names there, with the
-    /// BRIDGEPLAY_ prefix. It ignores links and files over 4 KiB.
-    fn in_quick_settings(&self, settings: &[Setting]) -> bool {
-        let path = self
-            .bridgeplay_data
-            .join(format!("quick-settings/{GAME_ID}.conf"));
-        if path.is_symlink() {
-            return false;
-        }
-        read_settings(&path, 4096).is_some_and(|text| {
-            text.lines().any(|line| {
-                let Some((key, value)) = line.trim().split_once('=') else {
-                    return false;
-                };
-                let picked = [
-                    "FPS_LIMIT",
-                    "FPS_LIMIT_OFF",
-                    "PERF_OVERLAY",
-                    "SCALING_FILTER",
-                ]
-                .iter()
-                .find(|name| key.strip_prefix("BRIDGEPLAY_") == Some(**name));
-                picked.is_some_and(|name| {
-                    settings
-                        .iter()
-                        .any(|(setting, valid)| setting == name && valid(value))
-                })
-            })
+    /// The value Bridgeplay uses for `setting`: a launch option, then its
+    /// per-game files.
+    fn chosen_value(&self, (setting, _): Setting, files: &FileSettings) -> Option<String> {
+        self.launch_option(setting)
+            .map(|value| value.to_string_lossy().into_owned())
+            .or_else(|| files.fixes.get(setting).cloned())
+    }
+
+    /// The launch option for `setting`, NOTPROTON_ before BRIDGEPLAY_. As in
+    /// Bridgeplay, one that's set but empty still wins over the ones after it.
+    fn launch_option(&self, setting: &str) -> Option<&OsString> {
+        ["NOTPROTON_", "BRIDGEPLAY_"]
+            .iter()
+            .find_map(|prefix| self.env.get(OsStr::new(&format!("{prefix}{setting}"))))
+    }
+
+    /// Bridgeplay's per-game files, in the order it reads them.
+    fn fix_files(&self) -> [PathBuf; 4] {
+        [
+            ("gamefixes-default", "default"),
+            ("gamefixes", "default"),
+            ("gamefixes-default", GAME_ID),
+            ("gamefixes", GAME_ID),
+        ]
+        .map(|(folder, name)| {
+            self.bridgeplay_data
+                .join(folder)
+                .join(format!("{name}.conf"))
         })
     }
 
-    /// The value Bridgeplay uses for `setting`: a launch option, NOTPROTON_
-    /// before BRIDGEPLAY_, then its per-game files. As in Bridgeplay, a launch
-    /// option that's set but empty still wins over the ones after it.
-    fn chosen_value(&self, setting: Setting) -> Option<String> {
-        ["NOTPROTON_", "BRIDGEPLAY_"]
-            .iter()
-            .find_map(|prefix| self.env.get(OsStr::new(&format!("{prefix}{}", setting.0))))
-            .map(|value| value.to_string_lossy().into_owned())
-            .or_else(|| self.fix_value(setting))
+    /// Where Bridgeplay's in-game sidebar saves a pick, until Steam moves it to
+    /// the launch options.
+    fn sidebar_file(&self) -> PathBuf {
+        self.bridgeplay_data
+            .join(format!("quick-settings/{GAME_ID}.conf"))
     }
 
-    /// The value Bridgeplay's per-game files give `setting`: the last one it
-    /// accepts, in the order Bridgeplay reads them. It ignores files over
-    /// 64 KiB.
-    fn fix_value(&self, (setting, valid): Setting) -> Option<String> {
-        let files = [
-            ("gamefixes-default", "default.conf".to_string()),
-            ("gamefixes", "default.conf".to_string()),
-            ("gamefixes-default", format!("{GAME_ID}.conf")),
-            ("gamefixes", format!("{GAME_ID}.conf")),
-        ];
-        let mut value = None;
-        for (folder, file) in files {
-            let path = self.bridgeplay_data.join(folder).join(file);
-            let Some(text) = read_settings(&path, 65536) else {
-                continue;
-            };
-            for (key, found) in text.lines().filter_map(fix_setting) {
-                if key == setting && valid(found) {
-                    value = Some(found.to_string());
+    /// Reads each of Bridgeplay's settings files once.
+    fn file_settings(&self) -> FileSettings {
+        let mut settings = FileSettings::default();
+        // The last value Bridgeplay accepts wins. It ignores files over 64 KiB.
+        for path in self.fix_files() {
+            read_settings(&path, 65536, |line| {
+                let Some((key, value)) = fix_setting(line) else {
+                    return;
+                };
+                for (setting, valid) in FRAME_LIMITS
+                    .into_iter()
+                    .chain([FRAME_GENERATION, SUSTAINED])
+                {
+                    if key == setting && valid(value) {
+                        settings.fixes.insert(setting, value.to_string());
+                    }
                 }
-            }
+            });
         }
-        value
+        // Bridgeplay applies this at the next start. It only takes the
+        // BRIDGEPLAY_ names here, and ignores links and files over 4 KiB.
+        let sidebar = self.sidebar_file();
+        if !sidebar.is_symlink() {
+            read_settings(&sidebar, 4096, |line| {
+                let pick = line
+                    .strip_prefix("BRIDGEPLAY_")
+                    .and_then(|line| line.split_once('='));
+                settings.sidebar_limit |= pick.is_some_and(|(key, value)| {
+                    FRAME_LIMITS
+                        .iter()
+                        .any(|(setting, valid)| key == *setting && valid(value))
+                });
+            });
+        }
+        settings
     }
 
     /// Turns off the game's own VSync once. With it on, any frame that misses
@@ -667,10 +691,6 @@ impl Launch {
             support.join("gamecontrollerdb.txt"),
             support.join("gamecontrollerdb.merged.txt"),
             support.join("release-xinput-usb"),
-            // A frame limit or other pick from Bridgeplay's in-game sidebar
-            // that Steam hasn't moved to the launch options yet. Only
-            // Bridgeplay's own steps read it.
-            support.join(format!("quick-settings/{GAME_ID}.conf")),
             app.join("Info.plist"),
             app.join("MacOS/launcher"),
             app.join("MacOS/wine"),
@@ -707,11 +727,11 @@ impl Launch {
         ] {
             files.push(system.join(dll).with_extension("dll"));
         }
-        for folder in ["gamefixes-default", "gamefixes"] {
-            for file in ["default.conf".into(), format!("{GAME_ID}.conf")] {
-                files.push(support.join(folder).join(file));
-            }
-        }
+        // Only Bridgeplay's own steps read these. The sidebar's can hold a frame
+        // limit or other pick that Steam hasn't moved to the launch options yet.
+        let mut settings = self.fix_files().to_vec();
+        settings.push(self.sidebar_file());
+        files.extend_from_slice(&settings);
         let mut inside: Vec<_> = fs::read_dir(data.join("pfx/drive_c/Program Files (x86)/Steam"))
             .ok()?
             .filter_map(|file| Some(file.ok()?.path()))
@@ -756,6 +776,12 @@ impl Launch {
         key += &file_id(game);
         for file in files {
             key += &file_id(&file);
+        }
+        // Bridgeplay ignores a sidebar file that's a link, and only checks the
+        // size of a per-game file that isn't one. So the same contents can
+        // count in one form and not the other.
+        for file in settings {
+            key += &format!("{file:?} is a link: {}\n", file.is_symlink());
         }
         for source in sources {
             key += &source_id(&source);
@@ -1292,26 +1318,77 @@ impl Launch {
     }
 }
 
-/// The text of one of Bridgeplay's settings files, if Bridgeplay would read
-/// it: a regular file, or a link to one, of at most `limit` bytes. Like
-/// Bridgeplay, this checks a link's own size, not its file's.
-fn read_settings(path: &Path, limit: u64) -> Option<String> {
+/// Gives `each` the lines of one of Bridgeplay's settings files, if Bridgeplay
+/// would read it: a regular file, or a link to one, of at most `limit` bytes.
+/// Like Bridgeplay, this checks a link's own size, not its file's, so the file
+/// can be any size.
+fn read_settings(path: &Path, limit: u64, each: impl FnMut(&str)) {
     // Opening another kind of file, such as a pipe, could wait forever.
-    if !path.is_file() || fs::symlink_metadata(path).ok()?.len() > limit {
-        return None;
+    let is_read =
+        path.is_file() && fs::symlink_metadata(path).is_ok_and(|file| file.len() <= limit);
+    if is_read && let Ok(file) = fs::File::open(path) {
+        settings_lines(BufReader::new(file), each);
     }
-    // Bridgeplay doesn't need the whole file to be valid UTF-8.
-    let text = fs::read(path).ok()?;
-    Some(String::from_utf8_lossy(&text).into_owned())
+}
+
+/// Gives `each` every line, read as Bridgeplay's shell reads it: without the
+/// spaces around it, and only up to a NUL. Lines too long to hold a setting are
+/// skipped, so this never holds much of the file at once.
+pub fn settings_lines(mut file: impl BufRead, mut each: impl FnMut(&str)) {
+    let is_space = |byte: u8| byte.is_ascii_whitespace() || byte == b'\x0b';
+    let mut line = Vec::new();
+    let mut ended = false;
+    let mut too_long = false;
+    loop {
+        let part = match file.fill_buf() {
+            Ok(part) => part,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            // Like the shell, stop here and keep what came before.
+            Err(_) => &[],
+        };
+        let at_end = part.is_empty();
+        let new_line = part.iter().position(|&byte| byte == b'\n');
+        let text = &part[..new_line.unwrap_or(part.len())];
+        for &byte in text {
+            if ended || too_long {
+                break;
+            }
+            let is_padding = is_space(byte) && (line.is_empty() || line.len() == LONGEST_LINE);
+            if byte == 0 {
+                ended = true;
+            } else if !is_padding {
+                too_long = line.len() == LONGEST_LINE;
+                if !too_long {
+                    line.push(byte);
+                }
+            }
+        }
+        let used = new_line.map_or(part.len(), |at| at + 1);
+        file.consume(used);
+        if at_end || new_line.is_some() {
+            while line.last().is_some_and(|&byte| is_space(byte)) {
+                line.pop();
+            }
+            if !too_long && !line.is_empty() {
+                // Bridgeplay doesn't need the file to be valid UTF-8.
+                each(&String::from_utf8_lossy(&line));
+            }
+            line.clear();
+            ended = false;
+            too_long = false;
+        }
+        if at_end {
+            return;
+        }
+    }
 }
 
 /// A line of one of Bridgeplay's per-game files, read as Bridgeplay reads it:
-/// the key, without BRIDGEPLAY_, and the value. `None` for blank lines,
-/// comments and keys that Bridgeplay rejects, such as `NOTPROTON_FPS_LIMIT` or
-/// `FPS_LIMIT =60`. Bridgeplay also rejects values with quotes, `$(`, backticks
-/// or control characters, or over 1024 characters.
-pub fn fix_setting(line: &str) -> Option<(&str, &str)> {
-    let line = line.trim_matches(|c: char| c.is_ascii_whitespace() || c == '\u{b}');
+/// the key, without BRIDGEPLAY_, and the value. `None` for comments and keys
+/// that Bridgeplay rejects, such as `NOTPROTON_FPS_LIMIT` or `FPS_LIMIT =60`.
+/// Bridgeplay also rejects values with quotes, `$(`, backticks or control
+/// characters, or over 1024 characters.
+fn fix_setting(line: &str) -> Option<(&str, &str)> {
     let (key, value) = line.split_once('=')?;
     let key_is_valid = key.starts_with(|c: char| c.is_ascii_uppercase())
         && key
