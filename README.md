@@ -6,7 +6,7 @@ macOS 26 or later. Then just press **Play** in Steam.
 **New in v0.4.2:** frames reach the screen much sooner. The game is still held
 to your display's refresh rate without tearing, but finished frames no longer
 wait in a long queue. The cost is that a few more frames repeat. In the game's
-opening on our M5 Pro with a 120 Hz display:
+opening on our M5 Pro with a 120 Hz display, the only refresh rate we measured:
 
 | | v0.4.1 | v0.4.2 |
 |---|---|---|
@@ -17,9 +17,13 @@ opening on our M5 Pro with a 120 Hz display:
 | Average FPS | 120.0 | 119.9 |
 
 To turn the limit off, add `BRIDGEPLAY_FPS_LIMIT_OFF=1 %command%` to the game's
-launch options in Steam. The screen may then tear a little. The
+launch options in Steam. The screen may then tear a little. To go back to
+v0.4.1's limit, open the game's **Properties > Compatibility** in Steam, so that
+Steam saves any pick you made in Bridgeplay's in-game sidebar. Then replace any
+frame limit in the launch options with
+`BRIDGEPLAY_FPS_LIMIT=display BRIDGEPLAY_FPS_LIMIT_OFF=0 %command%`. The
 [release notes](https://github.com/JosiahHands/justOnMac/releases/latest) say
-how this was measured, and how to go back to v0.4.1's frame limit.
+how this was measured.
 
 ## Install
 
@@ -70,9 +74,11 @@ For the best speed, plug in your Mac and turn off Low Power Mode.
   modifies and re-signs Steam, which removes a macOS security protection
   (hardened runtime). Valve doesn't support this, and it may break the Steam
   Subscriber Agreement.
-- justOnMac adds a launcher that skips Bridgeplay's setup steps when nothing
-  has changed. The game can still get stuck before its first frame. If that
-  happens, press **Stop** in Steam and try again.
+- justOnMac adds a launcher that skips Bridgeplay's setup steps when nothing it
+  checks has changed. It doesn't check everything that Bridgeplay repairs. If
+  something seems broken, add `BRIDGEPLAY_FULL_LAUNCH=1 %command%` to the launch
+  options once, to run every step. The game can still get stuck before its first
+  frame. If that happens, press **Stop** in Steam and try again.
 - It's [unclear](https://github.com/raymondchins/Bridgeplay/blob/v0.7.74/docs/GPTK-LICENSE.md)
   whether Apple's Game Porting Toolkit license covers playing games.
 - Setup has worked on one Mac with v0.1.0. The app's window hasn't been used for

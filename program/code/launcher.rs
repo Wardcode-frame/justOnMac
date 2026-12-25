@@ -4,10 +4,15 @@
 //! Bridgeplay then sets up Wine twice, once for that check and once for the
 //! game, even if nothing has changed. After Bridgeplay has started the game
 //! successfully, this skips a check that already passed, and runs the same
-//! final command that Bridgeplay used. If the game crashed last time, or
-//! anything that Bridgeplay would change or repair is different, such as the
-//! Wine files, the app's links or drive S:, Bridgeplay does all of its usual
-//! steps instead.
+//! final command that Bridgeplay used. If something that `launch_key` covers
+//! has changed, such as Wine, Bridgeplay's settings, the app's links or drive
+//! S:, Bridgeplay starts the game instead. The key doesn't cover everything
+//! that Bridgeplay repairs, such as Wine's links to fonts, or every graphics
+//! file for 32-bit programs.
+//!
+//! If a start from here ends badly, Bridgeplay does all of its steps next time.
+//! Wine's log and the exit code show most crashes. One that leaves no message
+//! in the log can look like quitting, because closing Wine hides the exit code.
 //!
 //! Steam runs this as a compatibility tool: `run <verb> <program> ...`
 
@@ -195,14 +200,19 @@ impl Launch {
     /// frames queue for the screen. justOnMac's frame pacer times each frame
     /// for the refresh it's meant for, so frames reach the screen much sooner.
     /// The queue also hid late frames, so a few more of them show. After one,
-    /// the pacer starts frames about two refreshes ahead for a few seconds, to
-    /// hide the next. The release notes have the measurements.
+    /// the pacer starts frames about two refreshes ahead at 120 Hz for a few
+    /// seconds, to hide the next. The release notes have the measurements, which
+    /// are all from a 120 Hz display.
     ///
     /// The pacer keeps display sync on, so the picture doesn't tear, and it's
     /// used whatever the user chose for Bridgeplay's VSync.
     ///
     /// This keeps any frame limit the user chose for Bridgeplay, including
-    /// turning the limit off. Bridgeplay's limit is used instead of the pacer
+    /// turning the limit off. To use Bridgeplay's limit as v0.4.1 did, the
+    /// launch options need `BRIDGEPLAY_FPS_LIMIT=display` and
+    /// `BRIDGEPLAY_FPS_LIMIT_OFF=0`, as a saved `FPS_LIMIT_OFF=1` would still
+    /// turn it off. A sidebar pick that Steam hasn't moved to the launch options
+    /// yet wins over both. Bridgeplay's limit is used instead of the pacer
     /// with frame generation or sustained performance, or if the pacer can't
     /// be saved. If the user turns on a limit in Bridgeplay's sidebar while
     /// playing, the pacer stands down.
@@ -221,7 +231,7 @@ impl Launch {
         // Frame generation makes its own frames between the game's.
         let frame_generation = self
             .chosen_value(FRAME_GENERATION, &files)
-            .is_some_and(|value| !is_off(OsStr::new(&value)));
+            .is_some_and(|value| !is_off(&value));
         // Sustained performance lowers Bridgeplay's limit while the Mac runs
         // hot, even if no limit is set. Only exactly 1 turns it on.
         let sustained = self
@@ -231,7 +241,9 @@ impl Launch {
             .then(|| self.save_pacer())
             .flatten();
         let Some(pacer) = pacer else {
-            return self.with_display_limit();
+            self.env
+                .insert("BRIDGEPLAY_FPS_LIMIT".into(), "display".into());
+            return self;
         };
         // Bridgeplay loads these after its own overlay, in the game's process.
         let name = OsString::from("STEAM_DYLD_INSERT_LIBRARIES");
@@ -241,22 +253,6 @@ impl Launch {
         }
         libraries.push(pacer);
         self.env.insert(name, libraries);
-        self
-    }
-
-    /// Bridgeplay's frame limit, held to the display's refresh rate. This
-    /// keeps any frame limit the user chose for Bridgeplay, including turning
-    /// it off.
-    pub fn with_frame_limit(self) -> Self {
-        if self.is_this_game() && !self.user_chose_limit(&self.file_settings()) {
-            return self.with_display_limit();
-        }
-        self
-    }
-
-    fn with_display_limit(mut self) -> Self {
-        self.env
-            .insert("BRIDGEPLAY_FPS_LIMIT".into(), "display".into());
         self
     }
 
@@ -413,8 +409,7 @@ impl Launch {
     pub fn run(&self) -> Result<i32> {
         let verb = self.args.first().map(|verb| verb.as_bytes());
         self.wait_for_wine_to_close();
-        let is_game = self.var("STEAM_COMPAT_APP_ID") == Some(OsStr::new(GAME_ID))
-            && self.var("STEAM_COMPAT_DATA_PATH").is_some();
+        let is_game = self.is_this_game() && self.var("STEAM_COMPAT_DATA_PATH").is_some();
         match verb {
             Some(b"run") if is_game && self.is_install_check() => self.check_installs(),
             Some(b"waitforexitandrun") if is_game => self.start(),
@@ -614,13 +609,18 @@ impl Launch {
         }
         let began = SystemTime::now();
         let ended = self.start_directly(&recorded, lock)?;
-        // Bridgeplay doesn't know about this start, so its own record can't
-        // show a crash. Unless the game drew something and ended well, let
-        // Bridgeplay start it next time.
-        let worked = ended.is_some_and(|(_, ended_well)| ended_well) && self.drew_since(began);
+        // Unless the game drew something and ended well, let Bridgeplay start
+        // it next time. A game that crashes can still exit with 0.
+        let worked = ended.is_some_and(|(_, ended_well)| ended_well)
+            && self.drew_since(began)
+            && !shows_crash(&self.wine_log());
         if !worked {
             let _ = fs::remove_file(saved);
             let _ = fs::remove_file(self.tool.join("install-check"));
+            // Bridgeplay doesn't know about this start, so its record can still
+            // say that the last one went well, and it would skip steps. Without
+            // a record, it does all of them, and then saves a new one.
+            let _ = fs::remove_file(self.last_launch());
         }
         Ok(ended.map(|(code, _)| code))
     }
@@ -831,12 +831,16 @@ impl Launch {
             || !has_profile(&pfx)
     }
 
+    /// Where Bridgeplay saves how its last launch of the game ended.
+    fn last_launch(&self) -> PathBuf {
+        self.data().join("bridgeplay-last-launch")
+    }
+
     /// Whether Bridgeplay's last launch of the game ended in one of the ways
     /// that lets Bridgeplay skip steps in the next one. If it crashed, or
     /// nothing was saved about it, Bridgeplay does all of them.
     fn last_launch_ended_well(&self) -> bool {
-        let last = fs::read_to_string(self.data().join("bridgeplay-last-launch"));
-        let last = last.unwrap_or_default();
+        let last = fs::read_to_string(self.last_launch()).unwrap_or_default();
         let code = last.lines().find_map(|line| line.strip_prefix("code="));
         matches!(code, Some("ok" | "quit_early" | "stopped_from_steam"))
     }
@@ -1195,15 +1199,18 @@ impl Launch {
         Some(copy)
     }
 
-    /// Whether the game has drawn anything since `began`, based on the log
-    /// that each launch replaces.
-    fn drew_since(&self, began: SystemTime) -> bool {
+    /// Wine's log, which each launch replaces.
+    fn wine_log(&self) -> String {
         let log = self
             .bridgeplay_data
             .join(format!("launchers/{GAME_ID}/bridgeplay-wine.log"));
+        String::from_utf8_lossy(&fs::read(log).unwrap_or_default()).into_owned()
+    }
+
+    /// Whether the game has drawn anything since `began`.
+    fn drew_since(&self, began: SystemTime) -> bool {
         let began = began.duration_since(UNIX_EPOCH).unwrap_or_default();
-        let text = fs::read(log).unwrap_or_default();
-        drew_after(&String::from_utf8_lossy(&text), began.as_millis())
+        drew_after(&self.wine_log(), began.as_millis())
     }
 
     /// Saves when each step happened, for tools/load-times.py.
@@ -1280,8 +1287,8 @@ fn is_frame_generation_setting(value: &str) -> bool {
 
 /// Off, as Bridgeplay reads a launch option: empty, 0, off, false or no, in
 /// any case.
-fn is_off(value: &OsStr) -> bool {
-    let value = value.to_string_lossy().to_ascii_lowercase();
+fn is_off(value: &str) -> bool {
+    let value = value.to_ascii_lowercase();
     matches!(value.as_str(), "" | "0" | "off" | "false" | "no")
 }
 
@@ -1322,16 +1329,41 @@ pub fn drew_after(log: &str, milliseconds: u128) -> bool {
         .any(|time| time >= milliseconds)
 }
 
-/// Whether a game that Steam didn't stop ended well. As in Bridgeplay, some exit
-/// codes always mean a crash: Windows errors, and signals such as 139. They
-/// don't include the signals that close a program. Closing Wine can hide how the
-/// game ended, so if this launcher closed it, a short game doesn't count.
+/// Whether Wine's log has one of the messages that Bridgeplay counts as a crash,
+/// in its script's `wine_crash_pattern`.
+pub fn shows_crash(log: &str) -> bool {
+    const ANYWHERE: [&str; 7] = [
+        "Unhandled page fault",
+        "Unhandled exception",
+        "Unhandled illegal instruction",
+        "Unhandled stack overflow",
+        "err:module:import_dll",
+        "err:module:LdrInitializeThunk",
+        "wine client error",
+    ];
+    const AT_START: [&str; 4] = [
+        "wine: Call from",
+        "wine: could not",
+        "wine: cannot",
+        "wine: failed",
+    ];
+    log.lines().any(|line| {
+        ANYWHERE.iter().any(|message| line.contains(message))
+            || AT_START.iter().any(|message| line.starts_with(message))
+    })
+}
+
+/// Whether the exit code of a game that Steam didn't stop fits one that ended
+/// well. As in Bridgeplay, only 0 does. But if this launcher closed Wine, the
+/// code can be from that instead: 0, 1, or a signal that closes programs. That
+/// says nothing about the game, so then a short one doesn't count, and only
+/// Wine's log can show that a longer one crashed.
 pub fn ended_well(code: i32, ran: Duration, closed_wine: bool) -> bool {
-    let crashed = matches!(
-        code,
-        3 | 5 | 9 | 23 | 29 | 53 | 66 | 99 | 116 | 253 | 132 | 133 | 134 | 136 | 138 | 139
-    );
-    !crashed && (ran >= SHORT_GAME || (!closed_wine && code == 0))
+    match code {
+        0 => !closed_wine || ran >= SHORT_GAME,
+        1 | 129 | 130 | 131 | 137 | 143 => closed_wine && ran >= SHORT_GAME,
+        _ => false,
+    }
 }
 
 /// Variables such as SteamAppId and SteamUser, but not STEAM_COMPAT_APP_ID.

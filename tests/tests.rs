@@ -15,8 +15,8 @@ use std::time::Duration;
 use std::{env, fs, thread};
 
 use just_on_mac::launcher::{
-    Launch, block_loader_links, drew_after, ended_well, environment, parse, tool_folder,
-    vsync_value,
+    Launch, block_loader_links, drew_after, ended_well, environment, parse, shows_crash,
+    tool_folder, vsync_value,
 };
 use just_on_mac::*;
 
@@ -1081,6 +1081,11 @@ fn save_command(launch: &Launch, command: &str) -> Vec<u8> {
     let key = launch.launch_key().unwrap();
     let saved = [key.as_bytes(), b"\0\0", command.as_bytes()].concat();
     fs::write(launch.tool.join("launch"), &saved).unwrap();
+    let data = &launch.env[OsStr::new("STEAM_COMPAT_DATA_PATH")];
+    write(
+        &Path::new(data).join("bridgeplay-last-launch"),
+        "version=1\ncode=ok\n",
+    );
     saved
 }
 
@@ -1428,22 +1433,27 @@ fn a_fast_start_that_crashes_brings_bridgeplay_back() {
     let wine = FakeWine::new(&mac);
     let saved = wine.start.tool.join("launch");
     let runs = wine.data.join("runs");
+    let last = wine.data.join("bridgeplay-last-launch");
     let folder = mac.paths.bridgeplay_data.join("launchers/225540");
     fs::create_dir_all(&folder).unwrap();
     let log = folder.join("bridgeplay-wine.log");
     let frame = "hook_next_drawable: drawable=yes t=99999999999999";
     let draw = format!("echo '{frame}' > '{}'", log.display());
 
-    // It draws, then crashes, every time. Bridgeplay's own record still says
-    // that its last launch ended well.
-    let crash = wine.command_with(&format!("{draw}; exit 139"));
-    for _ in 0..3 {
-        save_command(&wine.start, &crash);
+    // It draws, then crashes, every time. Wine can also exit with 0 after a
+    // crash, so then only its log shows it. Bridgeplay's own record still says
+    // that its last launch ended well, which would let it skip steps, so that
+    // has to go too.
+    let fault = "wine: Unhandled page fault on read access to 0000000000000000";
+    let message = format!("echo '{fault}' >> '{}'", log.display());
+    for (end, code) in [("exit 139", 139), ("exit 1", 1), (message.as_str(), 0)] {
+        save_command(&wine.start, &wine.command_with(&format!("{draw}; {end}")));
         let _ = fs::remove_file(&runs);
-        assert_eq!(wine.start.run().unwrap(), 139);
-        assert!(!runs.exists() && !saved.exists());
+        assert!(last.exists());
+        assert_eq!(wine.start.run().unwrap(), code);
+        assert!(!runs.exists() && !saved.exists() && !last.exists(), "{end}");
         assert_eq!(wine.start.run().unwrap(), 0);
-        assert!(runs.exists());
+        assert!(runs.exists() && !last.exists(), "{end}");
     }
 
     // A game that ends without an error can start this way again.
@@ -1451,7 +1461,7 @@ fn a_fast_start_that_crashes_brings_bridgeplay_back() {
     save_command(&wine.start, &wine.command_with(&draw));
     for _ in 0..2 {
         assert_eq!(wine.start.run().unwrap(), 0);
-        assert!(!runs.exists() && saved.exists());
+        assert!(!runs.exists() && saved.exists() && last.exists());
     }
 
     // Once the launcher sees that the game has gone, it closes Wine. How that
@@ -1508,8 +1518,11 @@ fn lets_bridgeplay_start_the_game_while_the_wine_files_are_locked() {
         r#"lockf -k -s -t 0 "$STEAM_COMPAT_DATA_PATH/.notproton-prefix.lock" true || exit 9
         touch "$STEAM_COMPAT_DATA_PATH/runs""#,
     );
+    save_command(&wine.start, &wine.command);
     write(&wine.data.join("bridgeplay-last-launch"), "code=crashed\n");
-    assert!(!wine.uses_saved_command());
+    let _ = fs::remove_file(wine.data.join("runs"));
+    assert_eq!(wine.start.run().unwrap(), 0);
+    assert!(wine.data.join("runs").exists());
 }
 
 /// Changes a file without changing its size, date or place on disk.
@@ -1846,8 +1859,8 @@ fn a_changed_game_drive_needs_bridgeplay() {
 fn a_crash_counts_however_long_the_game_ran() {
     let short = Duration::from_secs(59);
     let long = Duration::from_secs(60);
-    // Signals such as 139, and Windows errors such as 5.
-    for code in [139, 138, 134, 5] {
+    // Signals such as 139, Windows errors such as 5, and the game's own.
+    for code in [139, 138, 134, 5, 42, 255] {
         for closed_wine in [false, true] {
             assert!(!ended_well(code, long, closed_wine), "{code}");
             assert!(!ended_well(code, short, closed_wine), "{code}");
@@ -1858,8 +1871,41 @@ fn a_crash_counts_however_long_the_game_ran() {
         assert!(ended_well(code, long, true), "{code}");
         assert!(!ended_well(code, short, true), "{code}");
     }
-    assert!(ended_well(0, short, false));
-    assert!(!ended_well(1, short, false));
+    // Otherwise, the game or macOS did. Bridgeplay only counts 0 as fine.
+    for ran in [short, long] {
+        assert!(ended_well(0, ran, false));
+        for code in [1, 137, 143] {
+            assert!(!ended_well(code, ran, false), "{code}");
+        }
+    }
+}
+
+#[test]
+fn finds_the_crashes_that_bridgeplay_does_in_wines_log() {
+    for line in [
+        "wine: Unhandled page fault on execute access to 0 at address 0 (thread 01e4)",
+        "0024:Unhandled exception: unimplemented function a.dll.b called",
+        "wine: Unhandled illegal instruction at address 0",
+        "wine: Unhandled stack overflow",
+        "wine: Call from 0 to unimplemented function a.dll.b, aborting",
+        "wine: could not load ntdll.so",
+        "wine: cannot find L\"C:\\\\a.exe\"",
+        "wine: failed to open a.exe",
+        "0024:err:module:import_dll Library a.dll not found",
+        "0024:err:module:LdrInitializeThunk Importing dlls failed",
+        "wine client error:24: read: Connection reset by peer",
+    ] {
+        assert!(shows_crash(&format!("before\n{line}\nafter")), "{line}");
+    }
+    for line in [
+        "",
+        "0024:err:module:other a.dll",
+        "wine: configuration in '/pfx' has been updated.",
+        "the game says wine: cannot",
+        "Unhandled message",
+    ] {
+        assert!(!shows_crash(&format!("before\n{line}\nafter")), "{line}");
+    }
 }
 
 #[test]
@@ -2768,35 +2814,12 @@ fn paces_a_simulated_game() {
         "{}",
         String::from_utf8_lossy(&built.stderr)
     );
-    let run = Command::new(&program)
-        .env_remove("JUSTONMAC_PACE_FPS")
-        .output()
-        .unwrap();
+    let run = Command::new(&program).output().unwrap();
     assert!(
         run.status.success(),
         "{}",
         String::from_utf8_lossy(&run.stdout)
     );
-}
-
-#[test]
-fn bridgeplays_frame_limit_keeps_the_users_choice() {
-    let mac = FakeMac::new();
-    let game = game_dir(mac.steam()).join("JustCause3.exe");
-    let start = || fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
-    let limit = |launch: Launch| {
-        launch
-            .with_frame_limit()
-            .env
-            .get(OsStr::new("BRIDGEPLAY_FPS_LIMIT"))
-            .cloned()
-    };
-    assert_eq!(limit(start()), Some("display".into()));
-    let mut chosen = start();
-    chosen
-        .env
-        .insert("NOTPROTON_FPS_LIMIT_OFF".into(), "1".into());
-    assert_eq!(limit(chosen), None);
 }
 
 #[test]
