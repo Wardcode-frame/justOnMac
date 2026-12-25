@@ -1674,15 +1674,73 @@ fn paces_frames_to_the_display_unless_the_user_chose_a_limit() {
     assert_eq!(limit(both), paced);
     fs::remove_file(&defaults).unwrap();
 
-    // VSync the user turned on keeps Bridgeplay's limit too. The launcher's
-    // own default, VSync off, is paced.
-    let mut vsync = start();
-    vsync.env.insert("BRIDGEPLAY_VSYNC".into(), "1".into());
-    assert_eq!(limit(vsync), display);
-    assert_eq!(limit(start().with_vsync_off()), paced);
-    write(&fixes, "VSYNC=1\n");
-    assert_eq!(limit(start()), display);
-    write(&fixes, "VSYNC=0\n");
+    // An empty launch option still wins over the ones after it.
+    for (name, other) in [
+        ("NOTPROTON_FRAMEGEN", "BRIDGEPLAY_FRAMEGEN"),
+        ("NOTPROTON_SUSTAINED", "BRIDGEPLAY_SUSTAINED"),
+    ] {
+        let mut empty = start();
+        empty.env.insert(name.into(), "".into());
+        empty.env.insert(other.into(), "1".into());
+        assert_eq!(limit(empty), paced, "{name}");
+    }
+    write(&fixes, "FRAMEGEN=2\nSUSTAINED=1\n");
+    let mut empty = start();
+    empty.env.insert("BRIDGEPLAY_FRAMEGEN".into(), "".into());
+    empty.env.insert("BRIDGEPLAY_SUSTAINED".into(), "".into());
+    assert_eq!(limit(empty), paced);
+    fs::remove_file(&fixes).unwrap();
+
+    // Sustained performance has its own limit, so it keeps Bridgeplay's. Only
+    // exactly 1 turns it on.
+    for (name, value, expected) in [
+        ("BRIDGEPLAY_SUSTAINED", "1", &display),
+        ("NOTPROTON_SUSTAINED", "1", &display),
+        ("BRIDGEPLAY_SUSTAINED", "0", &paced),
+        ("BRIDGEPLAY_SUSTAINED", "yes", &paced),
+    ] {
+        let mut chosen = start();
+        chosen.env.insert(name.into(), value.into());
+        assert_eq!(&limit(chosen), expected, "{name}={value}");
+    }
+    for (line, expected) in [
+        ("SUSTAINED=1", &display),
+        ("BRIDGEPLAY_SUSTAINED=1", &display),
+        ("SUSTAINED=0", &paced),
+        ("SUSTAINED=yes", &paced),
+    ] {
+        write(&fixes, &format!("{line}\n"));
+        assert_eq!(&limit(start()), expected, "{line}");
+    }
+
+    // The pacer works with VSync, so it's used whatever the user chose.
+    for value in ["0", "1"] {
+        write(&fixes, &format!("VSYNC={value}\n"));
+        assert_eq!(limit(start()), paced, "{value}");
+        fs::remove_file(&fixes).unwrap();
+        let mut vsync = start();
+        vsync.env.insert("BRIDGEPLAY_VSYNC".into(), value.into());
+        assert_eq!(limit(vsync), paced, "{value}");
+    }
+
+    // Bridgeplay ignores its per-game files over 64 KiB.
+    let padded = |line: &str, size: usize| format!("{line}\n{}", "#".repeat(size - line.len() - 1));
+    write(&fixes, &padded("FPS_LIMIT=60", 65536));
+    assert_eq!(limit(start()), (None, None));
+    write(&fixes, &padded("FPS_LIMIT=60", 65537));
+    assert_eq!(limit(start()), paced);
+    write(&fixes, &padded("FRAMEGEN=2", 65537));
+    assert_eq!(limit(start()), paced);
+    // It reads them through links, and with text that isn't UTF-8.
+    fs::remove_file(&fixes).unwrap();
+    let linked = mac.home.join("linked.conf");
+    fs::write(&linked, b"# caf\xe9\nFPS_LIMIT=60\n").unwrap();
+    symlink(&linked, &fixes).unwrap();
+    assert_eq!(limit(start()), (None, None));
+    fs::remove_file(&fixes).unwrap();
+    // It skips anything else, such as a pipe, which would never finish.
+    let made = Command::new("/usr/bin/mkfifo").arg(&fixes).status();
+    assert!(made.unwrap().success());
     assert_eq!(limit(start()), paced);
     fs::remove_file(&fixes).unwrap();
 
@@ -1701,6 +1759,15 @@ fn paces_frames_to_the_display_unless_the_user_chose_a_limit() {
         write(&quick, &format!("{line}\n"));
         assert_eq!(&limit(start()), expected, "{line}");
     }
+    // It ignores that file if it's over 4 KiB or a link.
+    write(&quick, &padded("BRIDGEPLAY_FPS_LIMIT=60", 4096));
+    assert_eq!(limit(start()), (None, None));
+    write(&quick, &padded("BRIDGEPLAY_FPS_LIMIT=60", 4097));
+    assert_eq!(limit(start()), paced);
+    fs::remove_file(&quick).unwrap();
+    write(&linked, "BRIDGEPLAY_FPS_LIMIT=60\n");
+    symlink(&linked, &quick).unwrap();
+    assert_eq!(limit(start()), paced);
     fs::remove_file(&quick).unwrap();
 
     // If the pacer can't be saved, Bridgeplay's limit is used.
@@ -1747,22 +1814,10 @@ fn bridgeplays_frame_limit_keeps_the_users_choice() {
 }
 
 #[test]
-fn turns_vsync_off_once_and_keeps_the_users_choice() {
+fn turns_the_games_vsync_off_once() {
     let mac = FakeMac::new();
     let game = game_dir(mac.steam()).join("JustCause3.exe");
     let launch = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
-    let vsync = |launch: &Launch| launch.env.get(OsStr::new("BRIDGEPLAY_VSYNC")).cloned();
-
-    // Bridgeplay's VSync is turned off, unless the user chose a setting.
-    let launch = launch.with_vsync_off();
-    assert_eq!(vsync(&launch), Some("0".into()));
-    let mut chosen = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
-    chosen.env.insert("BRIDGEPLAY_VSYNC".into(), "1".into());
-    assert_eq!(vsync(&chosen.with_vsync_off()), Some("1".into()));
-    let fixes = mac.paths.bridgeplay_data.join("gamefixes/225540.conf");
-    write(&fixes, "VSYNC=1\n");
-    let fixed = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]).with_vsync_off();
-    assert_eq!(vsync(&fixed), None);
 
     // The game's own setting is turned off once, after the game has saved it.
     let data = mac.steam().join("steamapps/compatdata/225540");
@@ -1802,24 +1857,5 @@ fn turns_vsync_off_once_and_keeps_the_users_choice() {
             None,
             "{odd}"
         );
-    }
-
-    // Other games that use this launcher keep their own VSync.
-    let mut other = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
-    other
-        .env
-        .insert("STEAM_COMPAT_APP_ID".into(), "1234".into());
-    fs::remove_file(&fixes).unwrap();
-    assert_eq!(vsync(&other.with_vsync_off()), None);
-
-    // Bridgeplay's files can also use the full name.
-    write(&fixes, "BRIDGEPLAY_VSYNC=1\n");
-    let fixed = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]).with_vsync_off();
-    assert_eq!(vsync(&fixed), None);
-    // But not lines that Bridgeplay ignores.
-    for line in ["NOTPROTON_VSYNC=1", "VSYNC = 1", "VSYNC=on"] {
-        write(&fixes, &format!("{line}\n"));
-        let fixed = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]).with_vsync_off();
-        assert_eq!(vsync(&fixed), Some("0".into()), "{line}");
     }
 }
