@@ -10,12 +10,13 @@
 //! Steam runs this as a compatibility tool: `run <verb> <program> ...`
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString, c_int};
+use std::ffi::{CString, OsStr, OsString, c_char, c_int, c_void};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -60,12 +61,70 @@ unsafe extern "C" {
         new: *const u8,
         new_length: usize,
     ) -> c_int;
+    fn getuid() -> u32;
+    fn fcntl(file: c_int, command: c_int, ...) -> c_int;
+    fn getattrlist(
+        path: *const c_char,
+        wanted: *const AttributeList,
+        found: *mut c_void,
+        length: usize,
+        options: u32,
+    ) -> c_int;
+}
+
+/// macOS's `struct attrlist`.
+#[repr(C)]
+struct AttributeList {
+    count: u16,
+    reserved: u16,
+    common: u32,
+    volume: u32,
+    folder: u32,
+    file: u32,
+    fork: u32,
+}
+
+/// macOS's `struct flock`.
+#[repr(C)]
+struct FileLock {
+    start: i64,
+    length: i64,
+    pid: c_int,
+    kind: i16,
+    whence: i16,
 }
 
 const SIGHUP: c_int = 1;
 const SIGINT: c_int = 2;
 const SIGKILL: c_int = 9;
 const SIGTERM: c_int = 15;
+
+/// How many seconds Bridgeplay's Wine stays open after its last program.
+const WINE_STAYS_OPEN: u64 = 30;
+/// How many seconds the program that `start_wine_early` runs stays open.
+const EARLY_PROGRAM: u64 = 10;
+
+/// The parts of Wine that Bridgeplay checks before every launch. Without one
+/// of them, Wine didn't finish setting up its files.
+const CORE_DLLS: [&str; 7] = [
+    "kernel32", "mspatcha", "ucrtbase", "user32", "version", "win32u", "ws2_32",
+];
+
+/// Microsoft's C++ runtime. Bridgeplay tells Wine to use each one that isn't
+/// Wine's own.
+const CPP_RUNTIMES: [&str; 11] = [
+    "concrt140",
+    "msvcp140",
+    "msvcp140_1",
+    "msvcp140_2",
+    "msvcp140_atomic_wait",
+    "msvcp140_codecvt_ids",
+    "vcamp140",
+    "vccorlib140",
+    "vcomp140",
+    "vcruntime140",
+    "vcruntime140_1",
+];
 
 /// Returns this tool's folder if Steam is running this program as the tool.
 pub fn tool_folder(exe: &Path) -> Option<PathBuf> {
@@ -84,6 +143,7 @@ pub fn main(tool: &Path) -> Result<i32> {
             .join("compatibilitytools.d")
             .join(bridgeplay),
         bridgeplay_data: paths.bridgeplay_data,
+        wine_servers: format!("/tmp/.wine-{}", user_id()).into(),
         args: env::args_os().skip(1).collect(),
         env: env::vars_os().collect(),
     };
@@ -95,6 +155,8 @@ pub struct Launch {
     /// The Bridgeplay tool that this one stands in for.
     pub bridgeplay: PathBuf,
     pub bridgeplay_data: PathBuf,
+    /// Where Wine keeps a folder for each of this user's running servers.
+    pub wine_servers: PathBuf,
     /// The verb, then the program to run.
     pub args: Vec<OsString>,
     pub env: BTreeMap<OsString, OsString>,
@@ -112,6 +174,21 @@ const FRAME_LIMITS: [Setting; 2] = [("FPS_LIMIT", is_frame_limit), ("FPS_LIMIT_O
 pub struct Recorded {
     pub env: Vec<(OsString, OsString)>,
     pub command: Vec<OsString>,
+}
+
+/// Whether Wine is running for the game's Wine files.
+enum Wine {
+    Closed,
+    Open(WineServer),
+    /// It's starting or closing, or its details can't be read.
+    Unknown,
+}
+
+struct WineServer {
+    pid: c_int,
+    /// The socket's disk, place on it and creation time, as Bridgeplay writes
+    /// them. Each new server makes its own socket.
+    socket: String,
 }
 
 impl Launch {
@@ -371,7 +448,9 @@ impl Launch {
     fn check_installs(&self) -> Result<i32> {
         let saved = self.tool.join("install-check");
         let key = self.install_key();
-        if key.is_some() && fs::read_to_string(&saved).ok() == key {
+        // The check can install these itself, so they're added after it.
+        let with_runtimes = |key: &String| format!("{key}\n{}", self.cpp_runtimes());
+        if key.is_some() && fs::read_to_string(&saved).ok() == key.as_ref().map(with_runtimes) {
             self.log("skipped install check");
             self.start_wine_early();
             return Ok(0);
@@ -385,7 +464,7 @@ impl Launch {
         if let Some(key) = key
             && status.success()
         {
-            let _ = write_file(&saved, &key);
+            let _ = write_file(&saved, &with_runtimes(&key));
         }
         Ok(exit_code(status))
     }
@@ -396,8 +475,7 @@ impl Launch {
     /// template for new Wine files between games, and makes it again if the
     /// script is different, so its own script sets those up.
     fn check_folder(&self) -> PathBuf {
-        let is_set_up = self.data().join("pfx/system.reg").is_file() && !self.bridgeplay_has_work();
-        is_set_up
+        (!self.bridgeplay_has_work())
             .then(|| self.copy_bridgeplay())
             .flatten()
             .unwrap_or_else(|| self.bridgeplay.clone())
@@ -410,9 +488,12 @@ impl Launch {
     /// settings for the game aren't known yet. If those have changed,
     /// Bridgeplay closes it.
     fn start_wine_early(&self) {
-        if self.bridgeplay_has_work() {
+        if self.bridgeplay_has_work() || !self.last_launch_ended_well() {
             return;
         }
+        let Some(_lock) = self.lock_prefix() else {
+            return;
+        };
         let saved = fs::read(self.tool.join("launch")).unwrap_or_default();
         let Some(recorded) = after_key(&saved).and_then(parse) else {
             return;
@@ -432,7 +513,9 @@ impl Launch {
         if !files.is_some_and(|files| saved.starts_with(files.as_bytes())) {
             return;
         }
-        self.close_check_wine(&recorded);
+        if !self.wine_is_ready(&recorded) {
+            return;
+        }
         let wine = wine.join("lib/wine/x86_64-unix/wine");
         let command = |program: &Path| {
             let mut command = Command::new(program);
@@ -449,11 +532,21 @@ impl Launch {
         };
         // Wine stays ready for 30 seconds after its last program closes. Its
         // own services only stay open while another program is, so wait for
-        // about 10 seconds.
-        if command(&server).arg("-p30").status().is_ok() {
-            let wait = ["cmd.exe", "/c", "ping -n 11 127.0.0.1 >nul"];
-            let _ = command(&wine).args(wait).spawn();
+        // about 10 seconds. This fails if Wine is already open.
+        let started = command(&server)
+            .arg(format!("-p{WINE_STAYS_OPEN}"))
+            .status()
+            .is_ok_and(|status| status.success());
+        if !started {
+            return;
         }
+        // The game only uses this Wine if it can tell that it's this one.
+        if let Wine::Open(server) = self.wine_server() {
+            let note = format!("{}\n{}\n", server.socket, seconds_now());
+            let _ = write_file(&self.early_note(), &note);
+        }
+        let wait = format!("ping -n {} 127.0.0.1 >nul", EARLY_PROGRAM + 1);
+        let _ = command(&wine).args(["cmd.exe", "/c", &wait]).spawn();
     }
 
     /// Steam's list of what to install, and the Wine files it's installed in.
@@ -483,23 +576,43 @@ impl Launch {
         listen_for_stop();
         self.turn_off_game_vsync();
         let saved = self.tool.join("launch");
-        if let Some(recorded) = fs::read(&saved).ok().and_then(|data| self.matching(&data)) {
-            self.close_check_wine(&recorded);
-            let began = SystemTime::now();
-            let status = self.start_directly(&recorded)?;
-            // It's only reliable if the game draws something, so let
-            // Bridgeplay do all of its steps next time.
-            if status.is_none() || !self.drew_since(began) {
-                let _ = fs::remove_file(&saved);
-                let _ = fs::remove_file(self.tool.join("install-check"));
-            }
-            // If the saved command couldn't start at all, Bridgeplay can.
-            if let Some(status) = status {
-                return Ok(status);
-            }
+        if let Some(status) = self.start_from_saved(&saved)? {
+            return Ok(status);
         }
         let _ = fs::remove_file(&saved);
         self.start_with_bridgeplay(&saved)
+    }
+
+    /// Starts the game with the saved command. Returns `None` if Bridgeplay
+    /// has to start it instead, because something has changed, or because it
+    /// isn't certain that this is safe.
+    fn start_from_saved(&self, saved: &Path) -> Result<Option<i32>> {
+        let Ok(data) = fs::read(saved) else {
+            return Ok(None);
+        };
+        // Nothing else can change the Wine files between checking them and
+        // starting the game. Bridgeplay takes this lock itself, so it has to
+        // be released before Bridgeplay runs.
+        let Some(lock) = self.lock_prefix() else {
+            self.log("full start, the Wine files are locked");
+            return Ok(None);
+        };
+        let Some(recorded) = self.matching(&data) else {
+            return Ok(None);
+        };
+        if !self.wine_is_ready(&recorded) {
+            self.log("full start, Wine is in use");
+            return Ok(None);
+        }
+        let began = SystemTime::now();
+        let status = self.start_directly(&recorded, lock)?;
+        // It's only reliable if the game draws something, so let Bridgeplay do
+        // all of its steps next time.
+        if status.is_none() || !self.drew_since(began) {
+            let _ = fs::remove_file(saved);
+            let _ = fs::remove_file(self.tool.join("install-check"));
+        }
+        Ok(status)
     }
 
     /// Returns the saved command if nothing it depends on has changed. The
@@ -514,7 +627,7 @@ impl Launch {
             .env
             .iter()
             .any(|(name, value)| name == "WINEPREFIX" && Path::new(value) == prefix);
-        ours.then_some(recorded)
+        (ours && self.last_launch_ended_well()).then_some(recorded)
     }
 
     /// Everything that Bridgeplay's final command depends on. Returns `None`
@@ -539,9 +652,10 @@ impl Launch {
         let data = self.data();
         let support = &self.bridgeplay_data;
         let build = fs::read_to_string(self.bridgeplay.join("build")).ok()?;
-        let wine = support
-            .join(format!("runners/crossover-{}/CrossOver", build.trim()))
-            .join("lib");
+        let engine = support.join(format!("runners/crossover-{}/CrossOver", build.trim()));
+        let wine = engine.join("lib/wine");
+        let backends = engine.join("lib/notproton-backends");
+        let external = engine.join("lib/external");
         let app = support.join(format!("launchers/{GAME_ID}/Just Cause 3.app/Contents"));
         let system = data.join("pfx/drive_c/windows/system32");
         let mut files = vec![
@@ -551,6 +665,8 @@ impl Launch {
             self.bridgeplay.join("flavor"),
             support.join("overlay-shim.dylib"),
             support.join("gamecontrollerdb.txt"),
+            support.join("gamecontrollerdb.merged.txt"),
+            support.join("release-xinput-usb"),
             // A frame limit or other pick from Bridgeplay's in-game sidebar
             // that Steam hasn't moved to the launch options yet. Only
             // Bridgeplay's own steps read it.
@@ -558,37 +674,79 @@ impl Launch {
             app.join("Info.plist"),
             app.join("MacOS/launcher"),
             app.join("MacOS/wine"),
-            wine.join("../bin/wineserver"),
-            wine.join("wine/x86_64-unix/wine"),
-            wine.join("wine/x86_64-unix/ntdll.so"),
-            wine.join("wine/x86_64-windows/d3d11.dll"),
-            wine.join("notproton-backends/d3dmetal.enabled"),
-            wine.join("external/libd3dshared.dylib"),
-            wine.join("external/D3DMetal.framework/D3DMetal"),
-            system.join("d3d11.dll"),
-            system.join("dxgi.dll"),
-            system.join("nvapi64.dll"),
+            engine.join(".notproton-msync"),
+            engine.join("bin/wineserver"),
+            external.join("libd3dshared.dylib"),
+            external.join("D3DMetal.framework/D3DMetal"),
+            // The app links to what's in these folders, so adding or removing
+            // a file matters.
+            wine.clone(),
+            wine.join("x86_64-unix"),
+            wine.join("x86_64-unix/wine"),
+            wine.join("x86_64-unix/ntdll.so"),
+            // Wine updates its files if this is from another version.
+            data.join("pfx/.update-timestamp"),
             data.join("notproton-build"),
             data.join("notproton-msync"),
             data.join("notproton-game-drive"),
             data.join("notproton-hidden-controllers"),
+            // An install check doesn't get the game's launch options, so it
+            // can undo the setting that this stands for, and then deletes it.
+            data.join("notproton-disable-hidraw"),
         ];
+        for dll in [
+            "ntdll",
+            "d3d10",
+            "d3d10core",
+            "d3d11",
+            "d3d12",
+            "dxgi",
+            "winemetal",
+            "nvapi",
+            "nvapi64",
+        ] {
+            files.push(system.join(dll).with_extension("dll"));
+        }
         for folder in ["gamefixes-default", "gamefixes"] {
             for file in ["default.conf".into(), format!("{GAME_ID}.conf")] {
                 files.push(support.join(folder).join(file));
             }
         }
-        for folder in [
-            support.join("bridge"),
-            data.join("pfx/drive_c/Program Files (x86)/Steam"),
-        ] {
-            let mut inside: Vec<_> = fs::read_dir(&folder)
-                .ok()?
-                .filter_map(|file| Some(file.ok()?.path()))
-                .filter(|path| path.is_file())
-                .collect();
-            inside.sort();
-            files.extend(inside);
+        let mut inside: Vec<_> = fs::read_dir(data.join("pfx/drive_c/Program Files (x86)/Steam"))
+            .ok()?
+            .filter_map(|file| Some(file.ok()?.path()))
+            .filter(|path| path.is_file())
+            .collect();
+        inside.sort();
+        files.extend(inside);
+
+        // What Bridgeplay copies into the Wine files, from its Steam bridge
+        // and from Wine itself. Updating it in place changes nothing else.
+        let mut sources = vec![
+            engine.join("share/wine/wine.inf"),
+            wine.join("x86_64-unix/lsteamclient.so"),
+        ];
+        for folder in ["x86_64-windows", "i386-windows"] {
+            for dll in [
+                "ntdll",
+                "lsteamclient",
+                "d3d10",
+                "d3d10core",
+                "d3d11",
+                "d3d12",
+                "dxgi",
+                "winemetal",
+                "nvapi",
+                "nvapi64",
+                "nvngx",
+            ] {
+                sources.push(wine.join(folder).join(dll).with_extension("dll"));
+            }
+        }
+        add_files_inside(&support.join("bridge"), &mut sources).ok()?;
+        // DXMT, DXVK and the other graphics. An older engine has none.
+        if backends.exists() {
+            add_files_inside(&backends, &mut sources).ok()?;
         }
 
         let mut key = format!("{}\n{}\n", env!("CARGO_PKG_VERSION"), env::consts::ARCH);
@@ -599,6 +757,16 @@ impl Launch {
         for file in files {
             key += &file_id(&file);
         }
+        for source in sources {
+            key += &source_id(&source);
+        }
+        // The app has to use the same file as Wine does, or the game loads two
+        // copies of it. A new file with the same contents isn't the same file.
+        let is_linked = is_same_file(
+            &app.join("MacOS/ntdll.so"),
+            &wine.join("x86_64-unix/ntdll.so"),
+        );
+        key += &format!("ntdll.so linked: {is_linked}\n{}\n", self.cpp_runtimes());
         // Bridgeplay only reads the first line, the graphics it uses. The
         // second says why it chose them, and each install check changes it.
         let backend = data.join("notproton-backend");
@@ -611,9 +779,61 @@ impl Launch {
     /// Whether Bridgeplay has work waiting, such as repairing the Wine files.
     fn bridgeplay_has_work(&self) -> bool {
         let data = self.data();
-        ["notproton-switch", "notproton-rebuild"]
+        let pfx = data.join("pfx");
+        let Ok(mut files) = fs::read_dir(&data) else {
+            return true;
+        };
+        // Bridgeplay was interrupted while it replaced or set up the Wine
+        // files, or while it moved the user's folders inside them.
+        let was_interrupted = files.any(|file| {
+            file.map_or(true, |file| {
+                let name = file.file_name();
+                let name = name.as_bytes();
+                name.starts_with(b"pfx.replaced.") || name.starts_with(b"pfx.seeding.")
+            })
+        });
+        was_interrupted
+            || [
+                data.join("notproton-switch"),
+                data.join("notproton-rebuild"),
+                pfx.join("drive_c/users/.notproton-fold-moving"),
+            ]
             .iter()
-            .any(|waiting| data.join(waiting).exists())
+            .any(|waiting| fs::symlink_metadata(waiting).is_ok())
+            || !has_core_files(&pfx)
+    }
+
+    /// Whether Bridgeplay's last launch of the game ended in one of the ways
+    /// that lets Bridgeplay skip steps in the next one. If it crashed, or
+    /// nothing was saved about it, Bridgeplay does all of them.
+    fn last_launch_ended_well(&self) -> bool {
+        let last = fs::read_to_string(self.data().join("bridgeplay-last-launch"));
+        let last = last.unwrap_or_default();
+        let code = last.lines().find_map(|line| line.strip_prefix("code="));
+        matches!(code, Some("ok" | "quit_early" | "stopped_from_steam"))
+    }
+
+    /// Whether each part of Microsoft's C++ runtime is missing, Wine's own, or
+    /// Microsoft's, decided as Bridgeplay does. An install check can replace
+    /// Wine's own.
+    fn cpp_runtimes(&self) -> String {
+        let system = self.data().join("pfx/drive_c/windows/system32");
+        let kind = |name: &str| {
+            let path = system.join(name).with_extension("dll");
+            if !path.is_file() {
+                return "missing";
+            }
+            let mut mark = [0; 16];
+            let read = fs::File::open(path).and_then(|dll| dll.read_exact_at(&mut mark, 64));
+            if read.is_ok() && &mark == b"Wine builtin DLL" {
+                "wine"
+            } else {
+                "native"
+            }
+        };
+        CPP_RUNTIMES
+            .map(|name| format!("{name}={}", kind(name)))
+            .join(" ")
     }
 
     /// Bridgeplay's setting that runs all of its steps on every launch.
@@ -624,7 +844,7 @@ impl Launch {
 
     /// Runs the command Bridgeplay last used, with Steam's current details.
     /// Returns `None` if it couldn't start.
-    fn start_directly(&self, recorded: &Recorded) -> Result<Option<i32>> {
+    fn start_directly(&self, recorded: &Recorded, lock: fs::File) -> Result<Option<i32>> {
         let (program, args) = recorded
             .command
             .split_first()
@@ -650,6 +870,8 @@ impl Launch {
             self.log("couldn't start");
             return Ok(None);
         };
+        // Like Bridgeplay, only hold this until the game starts.
+        drop(lock);
         self.log_at("start", began);
         // Like Bridgeplay, keep the Mac awake while the game is open.
         let _ = Command::new("/usr/bin/caffeinate")
@@ -761,25 +983,202 @@ impl Launch {
         }
     }
 
+    /// Bridgeplay's own lock on the game's Wine files, which it holds while it
+    /// prepares them. `None` if another launch has it, or if Bridgeplay's app
+    /// is replacing the files. It's released when the file is dropped, and
+    /// programs that this starts don't keep it.
+    fn lock_prefix(&self) -> Option<fs::File> {
+        let data = self.data();
+        let rebuild = data.join(".notproton-rebuild.lock");
+        if fs::symlink_metadata(&rebuild).is_ok() {
+            open_lock(&rebuild)?.try_lock().ok()?;
+        }
+        let lock = open_lock(&data.join(".notproton-prefix.lock"))?;
+        lock.try_lock().ok()?;
+        Some(lock)
+    }
+
+    /// Finds Wine's server for the game's Wine files, the way Wine does.
+    fn wine_server(&self) -> Wine {
+        let Ok(pfx) = fs::metadata(self.data().join("pfx")) else {
+            return Wine::Unknown;
+        };
+        let folder = format!("server-{:x}-{:x}", pfx.dev(), pfx.ino());
+        let folder = self.wine_servers.join(folder);
+        let user = user_id();
+        for folder in [&self.wine_servers, &folder] {
+            match fs::symlink_metadata(folder) {
+                Ok(found) if found.is_dir() && found.uid() == user => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => return Wine::Closed,
+                _ => return Wine::Unknown,
+            }
+        }
+        // A server holds this lock for as long as it runs.
+        let pid = match lock_owner(&folder.join("lock")) {
+            Ok(Some(pid)) => pid,
+            Ok(None) => return Wine::Closed,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Wine::Closed,
+            Err(_) => return Wine::Unknown,
+        };
+        match fs::symlink_metadata(folder.join("socket")) {
+            Ok(socket) if socket.file_type().is_socket() && socket.uid() == user => {
+                let socket = format!(
+                    "{}:{}:{}",
+                    socket.dev(),
+                    socket.ino(),
+                    socket.st_birthtime()
+                );
+                Wine::Open(WineServer { pid, socket })
+            }
+            _ => Wine::Unknown,
+        }
+    }
+
+    /// Whether the game can start now. Either Wine is closed, or it's the Wine
+    /// that this launcher started early for the game. After an install check,
+    /// Bridgeplay leaves its own Wine open, and this closes it first. Any other
+    /// Wine is left for Bridgeplay to deal with.
+    fn wine_is_ready(&self, recorded: &Recorded) -> bool {
+        match self.wine_server() {
+            Wine::Unknown => false,
+            Wine::Closed => {
+                // These are about a Wine that has closed since.
+                let _ = fs::remove_file(self.check_note());
+                let _ = fs::remove_file(self.early_note());
+                true
+            }
+            Wine::Open(server) => {
+                self.started_early(&server) || self.close_check_wine(recorded, &server)
+            }
+        }
+    }
+
+    /// Where Bridgeplay describes the Wine that an install check left open.
+    fn check_note(&self) -> PathBuf {
+        self.data().join("bridgeplay-warm-server")
+    }
+
+    /// Where `start_wine_early` describes the Wine that it started.
+    fn early_note(&self) -> PathBuf {
+        self.tool.join("early-wine")
+    }
+
+    /// Whether `start_wine_early` started this server, for the game that's
+    /// starting now. An older one would have closed, unless another program is
+    /// using it.
+    fn started_early(&self, server: &WineServer) -> bool {
+        let note = own_note(&self.early_note()).unwrap_or_default();
+        let mut lines = note.lines();
+        lines.next() == Some(&server.socket)
+            && lines
+                .next()
+                .and_then(seconds_since)
+                .is_some_and(|age| age <= EARLY_PROGRAM + WINE_STAYS_OPEN)
+    }
+
     /// After an install check, Bridgeplay leaves its Wine open for the game,
     /// and saves a note about it. It can have the check's settings instead of
     /// the game's, such as for controllers, and only Bridgeplay's own steps
     /// compare them. So this closes it, as Bridgeplay does if they differ.
-    fn close_check_wine(&self, recorded: &Recorded) {
-        let note = self.data().join("bridgeplay-warm-server");
-        let server = recorded.env.iter().find(|(name, _)| name == "WINESERVER");
-        let Some((_, server)) = server.filter(|_| note.exists()) else {
-            return;
+    ///
+    /// The note can be older than the Wine that's open now, which could belong
+    /// to anything. This only closes the exact one in the note, and only if
+    /// nothing else has started using it. Returns whether it has closed.
+    fn close_check_wine(&self, recorded: &Recorded, server: &WineServer) -> bool {
+        let program = recorded.env.iter().find(|(name, _)| name == "WINESERVER");
+        let (Some((_, program)), Some(note)) = (program, own_note(&self.check_note())) else {
+            return false;
         };
-        let _ = Command::new(server)
+        if !self.is_check_wine(&note, Path::new(program), server) || self.is_in_use(server) {
+            return false;
+        }
+        let closed = Command::new(program)
             .arg("-k")
             .env_clear()
             .envs(recorded.env.iter().map(|(name, value)| (name, value)))
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            .status();
-        let _ = fs::remove_file(note);
+            .status()
+            .is_ok_and(|status| status.success());
+        // Without the note, nothing could tell whose Wine this is, so only
+        // delete it once Wine has closed.
+        let closed = closed && matches!(self.wine_server(), Wine::Closed);
+        if closed {
+            let _ = fs::remove_file(self.check_note());
+        }
+        closed
+    }
+
+    /// Whether Bridgeplay's note is about this server. This compares what
+    /// Bridgeplay does, except for settings that only matter for using the
+    /// server rather than closing it.
+    fn is_check_wine(&self, note: &str, program: &Path, server: &WineServer) -> bool {
+        let pfx = fs::metadata(self.data().join("pfx"));
+        let build = fs::read_to_string(self.bridgeplay.join("build"));
+        let (Ok(pfx), Ok(build), Ok(program)) = (pfx, build, fs::metadata(program)) else {
+            return false;
+        };
+        // `None` if it's missing or given twice.
+        let value = |wanted: &str| {
+            let mut found = note
+                .lines()
+                .filter_map(|line| line.split_once('='))
+                .filter(|(name, _)| *name == wanted);
+            let (_, value) = found.next()?;
+            found.next().is_none().then_some(value)
+        };
+        let program = format!(
+            "{}:{} {}:{}.{:09}",
+            program.dev(),
+            program.ino(),
+            program.size(),
+            program.mtime(),
+            program.mtime_nsec()
+        );
+        let expected = [
+            ("version", "1".to_string()),
+            ("uid", user_id().to_string()),
+            ("build", build.trim().to_string()),
+            ("arch", "x86_64-unix".to_string()),
+            ("server", program),
+            ("prefix", format!("{}:{}", pfx.dev(), pfx.ino())),
+            ("sock", server.socket.clone()),
+        ];
+        expected
+            .iter()
+            .all(|(name, wanted)| value(name) == Some(wanted))
+            // By now, it would have closed if nothing else were using it.
+            && value("ended")
+                .and_then(seconds_since)
+                .is_some_and(|age| age <= WINE_STAYS_OPEN)
+    }
+
+    /// Whether any program is using this server, other than Wine's own
+    /// services. Also true if that can't be checked.
+    fn is_in_use(&self, server: &WineServer) -> bool {
+        let pfx = self.data().join("pfx");
+        let uses_it = |details: &[Vec<u8>]| {
+            details
+                .iter()
+                .filter_map(|item| item.strip_prefix(b"WINEPREFIX="))
+                .any(|path| is_same_file(Path::new(OsStr::from_bytes(path)), &pfx))
+        };
+        // Some Macs don't show other programs' environments.
+        if !uses_it(&process_details(server.pid).1) {
+            return true;
+        }
+        let Ok(running) = run(Command::new("/bin/ps").args(["-x", "-o", "pid="])) else {
+            return true;
+        };
+        running
+            .lines()
+            .filter_map(|pid| pid.trim().parse::<c_int>().ok())
+            .filter(|&pid| pid != server.pid)
+            .any(|pid| {
+                let (_, details) = process_details(pid);
+                uses_it(&details) && !is_wine_service(&details)
+            })
     }
 
     /// Starting Wine while the last session is still closing could fail or
@@ -1136,11 +1535,179 @@ fn file_id(path: &Path) -> String {
     }
 }
 
+/// Like `file_id`, for the files that Bridgeplay copies or links from. Like
+/// Bridgeplay, this includes when anything about the file last changed, which
+/// shows an update that kept its size and date. Bridgeplay's launches don't
+/// affect that, except for ntdll.so, which each one can link to.
+fn source_id(path: &Path) -> String {
+    let link = fs::read_link(path).ok();
+    match fs::metadata(path) {
+        Ok(file) => format!(
+            "{path:?} {link:?} {} {} {}.{} {}.{}\n",
+            file.ino(),
+            file.size(),
+            file.mtime(),
+            file.mtime_nsec(),
+            file.ctime(),
+            file.ctime_nsec()
+        ),
+        Err(_) => format!("{path:?} {link:?} missing\n"),
+    }
+}
+
+/// Adds every file in `folder` and the folders in it, in order. Links are
+/// added, not followed.
+fn add_files_inside(folder: &Path, files: &mut Vec<PathBuf>) -> io::Result<()> {
+    let mut inside = fs::read_dir(folder)?.collect::<io::Result<Vec<_>>>()?;
+    inside.sort_by_key(fs::DirEntry::file_name);
+    for file in inside {
+        if file.file_type()?.is_dir() {
+            add_files_inside(&file.path(), files)?;
+        } else {
+            files.push(file.path());
+        }
+    }
+    Ok(())
+}
+
+fn is_same_file(one: &Path, other: &Path) -> bool {
+    match (fs::metadata(one), fs::metadata(other)) {
+        (Ok(one), Ok(other)) => (one.dev(), one.ino()) == (other.dev(), other.ino()),
+        _ => false,
+    }
+}
+
+/// Whether Wine finished setting up these files. Bridgeplay checks for the
+/// same DLLs before every launch, through Wine's own link to its C: drive.
+fn has_core_files(pfx: &Path) -> bool {
+    let settings = ["system.reg", "user.reg", "userdef.reg"]
+        .iter()
+        .all(|name| {
+            fs::symlink_metadata(pfx.join(name)).is_ok_and(|file| file.is_file() && file.len() > 0)
+        });
+    let windows = pfx.join("dosdevices/c:/windows");
+    let has_dlls = |folder: &str| {
+        CORE_DLLS.iter().all(|dll| {
+            windows
+                .join(folder)
+                .join(dll)
+                .with_extension("dll")
+                .is_file()
+        })
+    };
+    settings && has_dlls("system32") && (!windows.join("syswow64").is_dir() || has_dlls("syswow64"))
+}
+
+/// Which disk volume a file is on. A copy of a volume can keep every file's
+/// number and dates, but has its own UUID. `None` if the volume has no UUID.
+pub fn volume_id(path: &Path) -> Option<String> {
+    const VOLUME_INFO: u32 = 0x8000_0000;
+    const VOLUME_UUID: u32 = 0x0004_0000;
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    let wanted = AttributeList {
+        count: 5,
+        reserved: 0,
+        common: 0,
+        volume: VOLUME_INFO | VOLUME_UUID,
+        folder: 0,
+        file: 0,
+        fork: 0,
+    };
+    // The length of the result, then the UUID.
+    let mut found = [0u32; 5];
+    let length = size_of_val(&found);
+    // SAFETY: the path ends with a NUL, and the buffer and its length match.
+    let result =
+        unsafe { getattrlist(path.as_ptr(), &wanted, found.as_mut_ptr().cast(), length, 0) };
+    let uuid = &found[1..];
+    if result != 0 || found[0] as usize != length || uuid.iter().all(|&part| part == 0) {
+        return None;
+    }
+    let bytes = uuid.iter().flat_map(|part| part.to_ne_bytes());
+    Some(bytes.map(|byte| format!("{byte:02x}")).collect())
+}
+
+/// Opens one of Bridgeplay's locks. Like Bridgeplay, this refuses anything
+/// but a regular file.
+fn open_lock(path: &Path) -> Option<fs::File> {
+    const NO_LINKS: c_int = 0x100;
+    if fs::symlink_metadata(path).is_ok_and(|file| !file.is_file()) {
+        return None;
+    }
+    fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .custom_flags(NO_LINKS)
+        .open(path)
+        .ok()
+}
+
+/// The program that holds the lock on a Wine server's lock file.
+fn lock_owner(path: &Path) -> io::Result<Option<c_int>> {
+    const GET_LOCK: c_int = 7;
+    const UNLOCKED: i16 = 2;
+    const WRITE_LOCK: i16 = 3;
+    let file = fs::File::open(path)?;
+    let mut lock = FileLock {
+        start: 0,
+        length: 1,
+        pid: 0,
+        kind: WRITE_LOCK,
+        whence: 0,
+    };
+    // SAFETY: the file is open, and this only fills in the lock's details.
+    if unsafe { fcntl(file.as_raw_fd(), GET_LOCK, &raw mut lock) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((lock.kind != UNLOCKED).then_some(lock.pid))
+}
+
+/// A note that this user wrote. Like Bridgeplay, this ignores links and files
+/// over 64 KiB.
+fn own_note(path: &Path) -> Option<String> {
+    let note = fs::symlink_metadata(path).ok()?;
+    let is_ours = note.is_file() && note.uid() == user_id() && note.len() <= 65536;
+    is_ours.then(|| fs::read_to_string(path).ok()).flatten()
+}
+
+fn user_id() -> u32 {
+    // SAFETY: this only returns the user's number.
+    unsafe { getuid() }
+}
+
+fn seconds_now() -> u64 {
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    now.unwrap_or_default().as_secs()
+}
+
+/// `None` if it isn't a time, or hasn't happened yet.
+fn seconds_since(time: &str) -> Option<u64> {
+    seconds_now().checked_sub(time.parse().ok()?)
+}
+
+/// Whether a program is one that Wine runs by itself.
+fn is_wine_service(details: &[Vec<u8>]) -> bool {
+    let item = |at: usize| {
+        let item = details.get(at).map(Vec::as_slice).unwrap_or_default();
+        String::from_utf8_lossy(item).to_ascii_lowercase()
+    };
+    match item(0).strip_prefix(r"c:\windows\system32\") {
+        Some(
+            "services.exe" | "winedevice.exe" | "plugplay.exe" | "svchost.exe" | "rpcss.exe"
+            | "lsass.exe" | "conhost.exe",
+        ) => true,
+        // Without this, it's a window for looking at files.
+        Some("explorer.exe") => item(1) == "/desktop",
+        _ => false,
+    }
+}
+
 /// Changes only if the folder is replaced, not when its contents change.
 fn folder_id(path: &Path) -> Option<String> {
     let folder = fs::metadata(path).ok()?;
     Some(format!(
-        "{path:?} {} {}.{}\n",
+        "{path:?} {} {} {}.{}\n",
+        volume_id(path)?,
         folder.ino(),
         folder.st_birthtime(),
         folder.st_birthtime_nsec()
@@ -1166,6 +1733,14 @@ fn listen_for_stop() {
 
 /// Another program's environment, if it's this user's.
 pub fn environment(pid: c_int) -> Vec<Vec<u8>> {
+    let (arguments, mut details) = process_details(pid);
+    details.split_off(arguments.min(details.len()))
+}
+
+/// Another program's arguments, then its environment, if it's this user's. The
+/// number is how many arguments it started with. Wine can take some away
+/// later, and then the first variables are counted as arguments.
+fn process_details(pid: c_int) -> (usize, Vec<Vec<u8>>) {
     const CTL_KERN: c_int = 1;
     const KERN_PROCARGS2: c_int = 49;
     let name = [CTL_KERN, KERN_PROCARGS2, pid];
@@ -1183,22 +1758,18 @@ pub fn environment(pid: c_int) -> Vec<Vec<u8>> {
         )
     };
     if result != 0 || length < 4 {
-        return Vec::new();
+        return (0, Vec::new());
     }
     data.truncate(length);
     // The number of arguments, the program's path, then the arguments and the
     // environment, each ending with a NUL. The path can have extra NULs after it.
-    let count = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]);
+    let count = i32::from_ne_bytes([data[0], data[1], data[2], data[3]]).max(0) as usize;
     let mut items = data[4..].split(|&byte| byte == 0);
     let _path = items.next();
     let mut items = items.skip_while(|item| item.is_empty());
-    for _ in 0..count.max(0) {
-        items.next();
-    }
-    items
-        .filter(|item| !item.is_empty())
-        .map(<[u8]>::to_vec)
-        .collect()
+    let mut details: Vec<_> = items.by_ref().take(count).map(<[u8]>::to_vec).collect();
+    details.extend(items.filter(|item| !item.is_empty()).map(<[u8]>::to_vec));
+    (count, details)
 }
 
 fn check(child: &mut Child) -> Result<Option<ExitStatus>> {
