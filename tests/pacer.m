@@ -21,6 +21,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
+#import <pthread.h>
 #import <signal.h>
 #import <stdatomic.h>
 #import <stdbool.h>
@@ -112,6 +113,11 @@ static struct {
 	// Each window's game only turns display sync off once, before it draws.
 	bool asks_once;
 	bool loaded, could_tear;
+	// Has another thread draw a frame just before the next display sync
+	// setting is made. frame_drawn is set once it has.
+	bool draw_during_sync;
+	pthread_t other_thread;
+	_Atomic bool frame_drawn;
 } sim;
 
 static bool failed;
@@ -249,6 +255,13 @@ static kern_return_t sim_wait_until(uint64_t target)
 }
 @end
 
+static void *draw_on_other_thread(void *layer)
+{
+	[(Layer *)layer nextDrawable];
+	sim.frame_drawn = true;
+	return NULL;
+}
+
 @implementation Layer
 - (CGSize)drawableSize
 {
@@ -264,6 +277,15 @@ static kern_return_t sim_wait_until(uint64_t target)
 }
 - (void)setDisplaySyncEnabled:(BOOL)on
 {
+	if (sim.draw_during_sync) {
+		sim.draw_during_sync = false;
+		sim.frame_drawn = false;
+		CHECK(pthread_create(&sim.other_thread, NULL, draw_on_other_thread, self) == 0, "no thread");
+		// The other thread should have to wait for this one, so only give it
+		// some time.
+		for (int i = 0; i < 200 && !sim.frame_drawn; i++)
+			usleep(1000);
+	}
 	sync = on;
 }
 // The real method, which the pacer calls once it has waited.
@@ -909,6 +931,34 @@ static void gives_display_sync_back(void)
 	CHECK(small->sync, "the game can't turn display sync on");
 }
 
+// The game turns display sync off while another thread draws a frame.
+static void turn_sync_off_while_drawing(Layer *layer)
+{
+	sim.draw_during_sync = true;
+	[layer setDisplaySyncEnabled:NO];
+	pthread_join(sim.other_thread, NULL);
+}
+
+// The game's setting and the pacer's can come from two threads at once. The
+// pacer's always has the last word.
+static void sets_display_sync_from_two_threads(void)
+{
+	sim.asks_once = true;
+	Layer *layer = start(120);
+	bridgeplay_probe = sim_probe;
+	Game game = game_at(120, 0.7);
+	// The display's rate is known after the first frame, so the next is paced.
+	draw(layer, &game);
+	run_until(sim.main_at);
+	CHECK(display_hz == 120 && !layer->sync, "already paced");
+	turn_sync_off_while_drawing(layer);
+	CHECK(layer->sync, "display sync is off while pacing");
+	// Now that frame is the one that ends the pacing.
+	sidebar_limit = 1;
+	turn_sync_off_while_drawing(layer);
+	CHECK(!layer->sync, "display sync is still on after pacing");
+}
+
 static const struct {
 	const char *name;
 	void (*run)(void);
@@ -930,6 +980,7 @@ static const struct {
 	{"keeps a busy GPU busy", keeps_a_busy_gpu_busy},
 	{"paces with two drawables", paces_with_two_drawables},
 	{"gives display sync back", gives_display_sync_back},
+	{"sets display sync from two threads", sets_display_sync_from_two_threads},
 };
 
 int main(void)

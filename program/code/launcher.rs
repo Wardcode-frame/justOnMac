@@ -925,6 +925,7 @@ impl Launch {
         // game has quit, close them.
         let mut game_pid = None;
         let mut game_quit = false;
+        let mut closed_wine = false;
         let mut last_look = Instant::now();
         let status = loop {
             if server.is_none()
@@ -945,7 +946,10 @@ impl Launch {
                 && unsafe { kill(pid, 0) } != 0
             {
                 self.log("game quit");
-                self.close_wine(recorded, server.as_deref());
+                // If the program this started has already ended too, its exit
+                // code isn't from closing Wine. Wine is then closed below.
+                closed_wine =
+                    check(&mut game)?.is_none() && self.close_wine(recorded, server.as_deref());
                 game_pid = None;
                 game_quit = true;
             }
@@ -972,7 +976,7 @@ impl Launch {
         let code = exit_code(status);
         let ended_well = was_stopped
             || STOP.load(Ordering::Relaxed)
-            || ended_well(code, started.elapsed(), game_quit);
+            || ended_well(code, started.elapsed(), closed_wine);
         Ok(Some((code, ended_well)))
     }
 
@@ -1012,18 +1016,18 @@ impl Launch {
     /// other server belongs to another program. This runs in the background,
     /// because Wine can take most of a second to save its settings, and Steam
     /// doesn't need to wait for that. Wine's command keeps the lock until it
-    /// finishes, even after this exits.
-    fn close_wine(&self, recorded: &Recorded, server: Option<&str>) {
+    /// finishes, even after this exits. Returns whether this started closing it.
+    fn close_wine(&self, recorded: &Recorded, server: Option<&str>) -> bool {
         if !matches!(self.wine_server(), Wine::Open(open) if Some(open.as_str()) == server) {
-            return;
+            return false;
         }
         let server = recorded.env.iter().find(|(name, _)| name == "WINESERVER");
         let (Some((_, server)), Ok(lock)) = (server, self.closing_lock()) else {
-            return;
+            return false;
         };
         // If it's already closing, don't start again.
-        if lock.try_lock().is_ok() {
-            let _ = Command::new(server)
+        lock.try_lock().is_ok()
+            && Command::new(server)
                 .arg("-k")
                 .env_clear()
                 .envs(recorded.env.iter().map(|(name, value)| (name, value)))
@@ -1031,8 +1035,8 @@ impl Launch {
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .process_group(0)
-                .spawn();
-        }
+                .spawn()
+                .is_ok()
     }
 
     /// Bridgeplay's own lock on the game's Wine files, which it holds while it

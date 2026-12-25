@@ -40,6 +40,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <os/lock.h>
+#import <pthread.h>
 #import <stdatomic.h>
 #import <stdbool.h>
 #import <stdio.h>
@@ -92,6 +93,11 @@ static struct {
 // display sync the pacer holds on have. It's kept with the layer, so that the
 // game gets it back when the pacer lets go, even if another layer is paced now.
 static const char game_sync;
+// Held while a layer's display sync changes, from reading game_sync until the
+// real setting is made, so that two threads can't make theirs in the wrong
+// order. It's recursive in case the real setter comes back to the pacer's. The
+// other lock can be taken while this one is held, but not the other way around.
+static pthread_mutex_t sync_lock = PTHREAD_RECURSIVE_MUTEX_INITIALIZER;
 
 static uint64_t ticks(double seconds)
 {
@@ -197,25 +203,33 @@ static double drawable_area(id layer)
 	return size.width * size.height;
 }
 
-// Holds a layer's display sync on, or gives it back as the game last asked for.
-static void hold_sync(id layer, bool hold)
+static bool can_pace(double hz)
 {
+	return hz >= 24 && hz <= 500;
+}
+
+// Holds a layer's display sync on if it's paced, or gives it back as the game
+// last asked for. That's decided here, as another thread can have changed it
+// since the caller looked.
+static void update_sync(id layer)
+{
+	pthread_mutex_lock(&sync_lock);
 	os_unfair_lock_lock(&lock);
-	id asked = objc_getAssociatedObject(layer, &game_sync);
-	if (!hold && asked == nil) {
-		os_unfair_lock_unlock(&lock);
-		return;
-	}
-	bool on = ((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("displaySyncEnabled"));
-	if (!hold)
-		objc_setAssociatedObject(layer, &game_sync, nil, OBJC_ASSOCIATION_ASSIGN);
-	else if (asked == nil)
-		objc_setAssociatedObject(layer, &game_sync, (id)(on ? kCFBooleanTrue : kCFBooleanFalse),
-					 OBJC_ASSOCIATION_ASSIGN);
+	bool hold = (const void *)layer == paced_layer && can_pace(display_hz) && !atomic_load(&bridgeplay_limits);
 	os_unfair_lock_unlock(&lock);
-	bool wanted = hold || asked == (id)kCFBooleanTrue;
-	if (on != wanted)
-		set_display_sync(layer, sel_registerName("setDisplaySyncEnabled:"), wanted);
+	id asked = objc_getAssociatedObject(layer, &game_sync);
+	if (hold || asked != nil) {
+		bool on = ((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("displaySyncEnabled"));
+		if (!hold)
+			objc_setAssociatedObject(layer, &game_sync, nil, OBJC_ASSOCIATION_ASSIGN);
+		else if (asked == nil)
+			objc_setAssociatedObject(layer, &game_sync, (id)(on ? kCFBooleanTrue : kCFBooleanFalse),
+						 OBJC_ASSOCIATION_ASSIGN);
+		bool wanted = hold || asked == (id)kCFBooleanTrue;
+		if (on != wanted)
+			set_display_sync(layer, sel_registerName("setDisplaySyncEnabled:"), wanted);
+	}
+	pthread_mutex_unlock(&sync_lock);
 }
 
 // 2 or 3.
@@ -269,10 +283,11 @@ static void follow(uint64_t seq)
 	}
 }
 
-// A frame was late: the next ones are a burst.
-static void trouble(void)
+// Frame seq was late: the ones after it are a burst.
+static void trouble(uint64_t seq)
 {
-	burst_until = frame_seq + BURST_FRAMES;
+	if (seq + 1 + BURST_FRAMES > burst_until)
+		burst_until = seq + 1 + BURST_FRAMES;
 }
 
 // A frame reached the screen at shown (seconds, 0 if it never did). refresh is
@@ -315,7 +330,7 @@ static void frame_shown(uint64_t gen, uint64_t seq, uint64_t refresh, bool burst
 		lead = lead > lead_min + step ? lead - step : lead_min;
 	last_missed = missed;
 	if (missed)
-		trouble();
+		trouble(frame_seq);
 	os_unfair_lock_unlock(&lock);
 }
 
@@ -343,7 +358,7 @@ static id paced_next_drawable(id layer, SEL selector)
 	if (bridgeplay_limit_on()) {
 		// Bridgeplay's limit took over: give the game's sync setting back,
 		// so that Bridgeplay sees what the game asked for, not the pacer.
-		hold_sync(layer, false);
+		update_sync(layer);
 		return next_drawable(layer, selector);
 	}
 	uint64_t target = 0, refresh = 0, gen = 0, seq = 0;
@@ -359,7 +374,7 @@ static id paced_next_drawable(id layer, SEL selector)
 	if ((const void *)layer != paced_layer && paced_layer != NULL && now - paced_last < ticks(1.0) &&
 	    area <= paced_area) {
 		os_unfair_lock_unlock(&lock);
-		hold_sync(layer, false);
+		update_sync(layer);
 		return next_drawable(layer, selector);
 	}
 	if ((const void *)layer != paced_layer) {
@@ -377,7 +392,7 @@ static id paced_next_drawable(id layer, SEL selector)
 		dispatch_async_f(dispatch_get_main_queue(), (void *)CFRetain((CFTypeRef)layer), read_screen);
 	}
 	double hz = display_hz;
-	if (hz >= 24 && hz <= 500) {
+	if (can_pace(hz)) {
 		paced = true;
 		if (hz != logged_hz || count != drawables) {
 			log_rate = hz != logged_hz;
@@ -425,7 +440,7 @@ static id paced_next_drawable(id layer, SEL selector)
 				refresh = refresh_after(halfway_after(before));
 				uint64_t ahead = frame_seq < burst_until ? lead_burst : lead;
 				if ((int64_t)(now - (refresh - ahead)) > (int64_t)late_max)
-					trouble();
+					trouble(frame_seq);
 			}
 			burst = frame_seq < burst_until;
 			bool too_late = before == 0 || (int64_t)(soonest - halfway_after(refresh)) > 0;
@@ -444,7 +459,7 @@ static id paced_next_drawable(id layer, SEL selector)
 	os_unfair_lock_unlock(&lock);
 	if (log_rate)
 		fprintf(stderr, "justonmac pacer: pacing at %.2f Hz\n", hz);
-	hold_sync(layer, paced);
+	update_sync(layer);
 	// A signal can end the wait early.
 	while (target > mach_absolute_time() && mach_wait_until(target) == KERN_ABORTED)
 		;
@@ -455,7 +470,7 @@ static id paced_next_drawable(id layer, SEL selector)
 		uint64_t got = mach_absolute_time();
 		if (gen == generation && seq + RECENT > frame_seq) {
 			if ((int64_t)(got - target) > (int64_t)late_max)
-				trouble();
+				trouble(seq);
 			recent[seq % RECENT].begun = got;
 			follow(seq);
 		}
@@ -476,14 +491,14 @@ static id paced_next_drawable(id layer, SEL selector)
 // setting turns it off, which would let the picture tear.
 static void paced_set_display_sync(id layer, SEL selector, BOOL on)
 {
-	os_unfair_lock_lock(&lock);
+	pthread_mutex_lock(&sync_lock);
 	if (objc_getAssociatedObject(layer, &game_sync) != nil) {
 		objc_setAssociatedObject(layer, &game_sync, (id)(on ? kCFBooleanTrue : kCFBooleanFalse),
 					 OBJC_ASSOCIATION_ASSIGN);
 		on = YES;
 	}
-	os_unfair_lock_unlock(&lock);
 	set_display_sync(layer, selector, on);
+	pthread_mutex_unlock(&sync_lock);
 }
 
 __attribute__((constructor)) static void pacer_load(void)

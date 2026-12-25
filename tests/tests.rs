@@ -1467,15 +1467,28 @@ fn a_fast_start_that_crashes_brings_bridgeplay_back() {
     // Once the launcher sees that the game has gone, it closes Wine. How that
     // ends says nothing about the game. Some Macs, such as GitHub's macOS 15
     // ones, don't show the game, so there the exit code is all there is.
+    let server = wine.folder.join("server");
+    let start_wine = format!("{} -p30", server.display());
     let bash = visible_bash(&mac);
     let game = format!(
         r"{draw}; (exec -a 'C:\games\JustCause3.exe' '{}' -c 'sleep 2; exit 139'); sleep 1; exit 0",
         bash.display()
     );
-    save_command(&wine.start, &wine.command_with(&game));
+    save_command(
+        &wine.start,
+        &wine.command_with(&format!("{start_wine}; {game}")),
+    );
     assert_eq!(wine.start.run().unwrap(), 0);
+    assert_eq!(wine.asked(), "-p30\n-k\n");
     let steps = fs::read_to_string(wine.data.join("justonmac-launch.log")).unwrap();
     assert_eq!(saved.exists(), !steps.contains("game quit"), "{steps}");
+
+    // If Wine has already gone by then, there's nothing to close, so the exit
+    // code is the game's own.
+    save_command(&wine.start, &wine.command_with(&game));
+    assert_eq!(wine.start.run().unwrap(), 0);
+    assert_eq!(wine.asked(), "");
+    assert!(saved.exists());
 }
 
 #[test]
