@@ -10,7 +10,7 @@
 // The game works on a frame, asks for a drawable, and starts the next frame
 // while the GPU does the last step of this one. With display sync on, the
 // display shows the oldest finished frame at each refresh. A window has three
-// drawables, and one is only free again once the frame after it is shown.
+// drawables, or two, and one is only free again once the frame after it is shown.
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -73,6 +73,7 @@ typedef struct {
 @public
 	Drawable *drawables[DRAWABLES], *queue[DRAWABLES], *on_screen;
 	int queued, frame_count;
+	int count; // How many of the drawables it has: 2 or 3.
 	double width;
 	double hz; // What this window's display says, if it isn't the simulated one.
 	BOOL sync;
@@ -108,6 +109,8 @@ static struct {
 	// Every so many waits, one ends this much late.
 	int late_every;
 	int64_t late_by;
+	// Each window's game only turns display sync off once, before it draws.
+	bool asks_once;
 	bool loaded, could_tear;
 } sim;
 
@@ -251,6 +254,10 @@ static kern_return_t sim_wait_until(uint64_t target)
 {
 	return CGSizeMake(width, 1000);
 }
+- (unsigned long)maximumDrawableCount
+{
+	return (unsigned long)count;
+}
 - (BOOL)displaySyncEnabled
 {
 	return sync;
@@ -263,10 +270,10 @@ static kern_return_t sim_wait_until(uint64_t target)
 - (id)nextDrawable
 {
 	frames[frame_count].begun = sim.now;
-	if (owns_sync && self == paced_layer && !sync)
+	if (objc_getAssociatedObject(self, &game_sync) != nil && !sync)
 		sim.could_tear = true;
 	for (int64_t start = sim.now; sim.now - start < SECOND; run_until(sim.next_refresh))
-		for (int i = 0; i < DRAWABLES; i++)
+		for (int i = 0; i < count; i++)
 			if (!drawables[i]->busy) {
 				drawables[i]->busy = true;
 				return drawables[i];
@@ -296,6 +303,8 @@ static Layer *new_layer(double width)
 	Layer *layer = [[Layer alloc] init];
 	for (int i = 0; i < DRAWABLES; i++)
 		layer->drawables[i] = [[Drawable alloc] init];
+	layer->count = DRAWABLES;
+	layer->sync = YES;
 	layer->width = width;
 	layer->frames = calloc(MAX_FRAMES, sizeof(Frame));
 	sim.layers[sim.layer_count++] = layer;
@@ -335,7 +344,7 @@ static void draw(Layer *layer, const Game *game)
 	int number = layer->frame_count;
 	bool spike = game->spike_every && number % game->spike_every == game->spike_every - 1;
 	// The game's own setting keeps turning display sync off.
-	if (number % 500 == 0)
+	if (number % 500 == 0 && (number == 0 || !sim.asks_once))
 		[layer setDisplaySyncEnabled:NO];
 	run_until(sim.now + (spike && game->work_spike ? game->work_spike : between(game->work_low, game->work_high)));
 	Frame *frame = &layer->frames[number];
@@ -429,11 +438,16 @@ static Game game_at(double hz, double share)
 
 // ---- The scenarios ----
 
+static void stop_pacing(void)
+{
+	method_setImplementation(class_getInstanceMethod([Layer class], @selector(nextDrawable)), (IMP)next_drawable);
+}
+
 // Without the pacer, the simulated game has the queue that the pacer is for.
 static void queues_without_the_pacer(void)
 {
 	Layer *layer = start(120);
-	method_setImplementation(class_getInstanceMethod([Layer class], @selector(nextDrawable)), (IMP)next_drawable);
+	stop_pacing();
 	Game game = game_at(120, 0.7);
 	Result r = measured("no pacer", layer, play(layer, &game, 10 * SECOND));
 	CHECK(r.mean > 2, "%.2f refreshes", r.mean);
@@ -790,14 +804,109 @@ static void paces_only_the_largest_window(void)
 	CHECK_WORST(r, 2);
 }
 
-static void holds_a_fixed_rate(void)
+// A GPU that needs about a refresh or longer for each frame, and a game that
+// needs little. Frames only come as fast as the GPU can draw them if it always
+// has the next one.
+static void keeps_a_busy_gpu_busy(void)
 {
-	setenv("JUSTONMAC_PACE_FPS", "60", 1);
-	Layer *layer = start(120);
-	Game game = game_at(120, 0.7);
-	Result r = measured("fixed", layer, play(layer, &game, 20 * SECOND));
-	CHECK(r.fps > 59.5 && r.fps < 60.5, "%.2f fps", r.fps);
-	CHECK_WORST(r, 1.6);
+	const struct {
+		double hz, gpu; // How long the GPU takes, in milliseconds.
+	} games[] = {{60, 16.5}, {60, 18}, {60, 22}, {50, 18.5}, {50, 21.5}, {50, 26}, {120, 9}};
+	enum { GAMES = sizeof(games) / sizeof(games[0]) };
+	Result paced[GAMES];
+	Layer *layer = start(60);
+	for (int i = 0; i < 2 * GAMES; i++) {
+		double hz = games[i % GAMES].hz, gpu = games[i % GAMES].gpu;
+		if (i == GAMES)
+			stop_pacing();
+		set_display(hz);
+		Game game = {3 * MS, 5 * MS, (int64_t)((gpu - 0.5) * MS), (int64_t)((gpu + 0.5) * MS)};
+		play(layer, &game, 10 * SECOND);
+		printf("  %.1f ms at %.0f Hz\n", gpu, hz);
+		Result r = measured(i < GAMES ? "paced" : "not paced", layer, play(layer, &game, 20 * SECOND));
+		if (i < GAMES) {
+			paced[i] = r;
+			continue;
+		}
+		CHECK_FPS(paced[i - GAMES], r.fps * 0.985);
+		CHECK_LATENCY(paced[i - GAMES], latency(r) - 4);
+	}
+}
+
+// One drawable is on the screen and one waits for it, so frames can't start
+// over a refresh ahead. A burst still ends.
+static void paces_with_two_drawables(void)
+{
+	double rates[] = {60, 120, 240};
+	Layer *layer = start(60);
+	layer->count = 2;
+	for (int i = 0; i < 3; i++) {
+		double hz = rates[i], usual = hz < 100 ? 8.5 : hz < 200 ? 8.1 : 4;
+		printf("  at %.0f Hz\n", hz);
+		set_display(hz);
+		Game game = game_at(hz, 0.5);
+		play(layer, &game, 5 * SECOND);
+		Result r = measured("steady", layer, play(layer, &game, 20 * SECOND));
+		CHECK_FPS(r, hz * 0.998);
+		CHECK_LATENCY(r, usual);
+		game.spike_every = 240;
+		game.work_spike = (int64_t)(1.6e9 / hz);
+		r = measured("late frames", layer, play(layer, &game, 20 * SECOND));
+		CHECK_WORST(r, 1);
+		CHECK_REPEATS(r, 20 * (int)hz / 240);
+		game.spike_every = 0;
+		play(layer, &game, 7 * SECOND);
+		r = measured("steady again", layer, play(layer, &game, 20 * SECOND));
+		CHECK_LATENCY(r, usual);
+		CHECK_REPEATS(r, 0);
+	}
+}
+
+static int sidebar_limit;
+static void sim_probe(int *mode, double *fps, int *a, int *b)
+{
+	*mode = sidebar_limit;
+}
+
+// The game turns display sync off once, before its first frame, and gets that
+// back whenever its window isn't paced.
+static void gives_display_sync_back(void)
+{
+	sim.asks_once = true;
+	Layer *small = start(120);
+	bridgeplay_probe = sim_probe;
+	Game game = game_at(120, 0.7), quick = {MS / 10, MS / 5, MS / 10, MS / 5};
+	play(small, &game, SECOND);
+	CHECK(small->sync, "display sync is off while pacing");
+	// The display's rate isn't known for a while.
+	sim.reported_hz = 0;
+	play(small, &game, 4 * SECOND);
+	CHECK(!small->sync, "display sync is still on without a rate");
+	sim.reported_hz = 120;
+	play(small, &game, 4 * SECOND);
+	CHECK(small->sync, "display sync is off once the rate is known");
+	// A larger window takes over. Its game changes its mind while it's paced.
+	Layer *large = new_layer(2000);
+	for (int i = 0; i < 100; i++) {
+		draw(large, &game);
+		draw(small, &quick);
+	}
+	CHECK(paced_layer == large && large->sync, "display sync is off for the new window");
+	CHECK(!small->sync, "display sync is still on for the old window");
+	[large setDisplaySyncEnabled:YES];
+	// The first is paced again once the larger one stops drawing.
+	run_until(sim.now + 2 * SECOND);
+	play(small, &game, SECOND);
+	CHECK(paced_layer == small && small->sync, "display sync is off for the first window");
+	// Bridgeplay's own limit, from its sidebar, ends the pacing for good.
+	for (sidebar_limit = 1; sidebar_limit >= 0; sidebar_limit--) {
+		draw(small, &game);
+		draw(large, &game);
+		CHECK(!small->sync, "display sync is still on with a limit of %d", sidebar_limit);
+		CHECK(large->sync, "display sync is off with a limit of %d", sidebar_limit);
+	}
+	[small setDisplaySyncEnabled:YES];
+	CHECK(small->sync, "the game can't turn display sync on");
 }
 
 static const struct {
@@ -818,7 +927,9 @@ static const struct {
 	{"notices a new display at once", notices_a_new_display_at_once},
 	{"ignores the display of an earlier window", ignores_the_display_of_an_earlier_window},
 	{"paces only the largest window", paces_only_the_largest_window},
-	{"holds a fixed rate", holds_a_fixed_rate},
+	{"keeps a busy GPU busy", keeps_a_busy_gpu_busy},
+	{"paces with two drawables", paces_with_two_drawables},
+	{"gives display sync back", gives_display_sync_back},
 };
 
 int main(void)

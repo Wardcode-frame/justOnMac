@@ -19,13 +19,18 @@
 //
 // After a frame that starts late or misses its refresh, the next 360 are a
 // burst: they start 17 ms ahead, or just under two refreshes if that's shorter.
-// At 120 Hz, that keeps one finished frame waiting for the screen, which hides
-// the next late one. It adds about a refresh of latency, so the lead goes back
-// to normal once 360 frames pass without trouble.
+// That's about two refreshes at 120 Hz, which keeps one finished frame waiting
+// for the screen and hides the next late one. At 60 Hz it's about one, and
+// frames that still miss in a burst make it longer, up to just under two: a GPU
+// that needs over a refresh for a frame has to work on two at once. A burst
+// adds latency, so the lead goes back to normal once 360 frames pass without
+// trouble.
+//
+// With two drawables instead of three, frames never start more than one refresh
+// ahead: no drawable is free before that.
 //
 // The launcher adds this to the game's process through Bridgeplay, which loads
-// STEAM_DYLD_INSERT_LIBRARIES after its own overlay. JUSTONMAC_PACE_FPS sets a
-// fixed rate, mainly for tests; 0 turns the pacer off.
+// STEAM_DYLD_INSERT_LIBRARIES after its own overlay.
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <CoreGraphics/CoreGraphics.h>
@@ -48,7 +53,7 @@ static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 static const void *paced_layer;
 static double paced_area;
 static uint64_t paced_last, last_slot, screen_asked;
-static double fixed_fps, logged_hz;
+static double logged_hz;
 // The refresh rate of the display the game's window is on, read on the main
 // thread. 0 until it's known.
 static double display_hz;
@@ -67,20 +72,26 @@ static void (*bridgeplay_probe)(int *, double *, int *, int *);
 static uint64_t last_refresh, lead, lead_min, lead_max, step, interval;
 static uint64_t generation, frame_seq, newest_seen;
 static uint64_t shown_count;
-static bool last_missed, owns_sync;
+static bool last_missed;
 // burst_until: after trouble, frames before this one start lead_burst ahead.
+// It's burst_min when a burst starts, or lead if that's longer, and at most
+// burst_max.
 // need: how long before its refresh a frame must start to make it.
 // late_max: a frame that starts later than this after its slot is trouble.
 #define BURST_FRAMES 360
-static uint64_t lead_burst, burst_until, need, late_max;
+static uint64_t lead_burst, burst_min, burst_max, burst_until, need, late_max;
+// How many drawables the paced window has.
+static unsigned long drawables;
 // The latest frames: when each started, and the refresh it was or should be
 // shown at.
 #define RECENT 16
 static struct {
 	uint64_t begun, refresh;
 } recent[RECENT];
-// What the game last asked for, to give back when the pacer lets go.
-static int game_sync = -1;
+// The key for what a layer's game last asked for, which only layers whose
+// display sync the pacer holds on have. It's kept with the layer, so that the
+// game gets it back when the pacer lets go, even if another layer is paced now.
+static const char game_sync;
 
 static uint64_t ticks(double seconds)
 {
@@ -186,6 +197,36 @@ static double drawable_area(id layer)
 	return size.width * size.height;
 }
 
+// Holds a layer's display sync on, or gives it back as the game last asked for.
+static void hold_sync(id layer, bool hold)
+{
+	os_unfair_lock_lock(&lock);
+	id asked = objc_getAssociatedObject(layer, &game_sync);
+	if (!hold && asked == nil) {
+		os_unfair_lock_unlock(&lock);
+		return;
+	}
+	bool on = ((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("displaySyncEnabled"));
+	if (!hold)
+		objc_setAssociatedObject(layer, &game_sync, nil, OBJC_ASSOCIATION_ASSIGN);
+	else if (asked == nil)
+		objc_setAssociatedObject(layer, &game_sync, (id)(on ? kCFBooleanTrue : kCFBooleanFalse),
+					 OBJC_ASSOCIATION_ASSIGN);
+	os_unfair_lock_unlock(&lock);
+	bool wanted = hold || asked == (id)kCFBooleanTrue;
+	if (on != wanted)
+		set_display_sync(layer, sel_registerName("setDisplaySyncEnabled:"), wanted);
+}
+
+// 2 or 3.
+static unsigned long drawable_count(id layer)
+{
+	SEL count = sel_registerName("maximumDrawableCount");
+	return class_respondsToSelector(object_getClass(layer), count)
+		       ? ((unsigned long (*)(id, SEL))objc_msgSend)(layer, count)
+		       : 3;
+}
+
 static bool bridgeplay_limit_on(void)
 {
 	if (atomic_load(&bridgeplay_limits))
@@ -208,6 +249,13 @@ static uint64_t refresh_after(uint64_t time)
 	return last_refresh + (uint64_t)(count * (int64_t)interval);
 }
 
+// Halfway from a refresh to the next. Refreshes aren't reported at exactly even
+// times, so a time belongs to a later refresh once it's past this.
+static uint64_t halfway_after(uint64_t refresh)
+{
+	return refresh + interval / 2;
+}
+
 // Works out again which refresh each frame from seq on gets: the first after
 // the frame before it that it started early enough for.
 static void follow(uint64_t seq)
@@ -215,22 +263,22 @@ static void follow(uint64_t seq)
 	for (; seq < frame_seq; seq++) {
 		uint64_t soonest = recent[seq % RECENT].begun + need;
 		uint64_t before = recent[(seq + RECENT - 1) % RECENT].refresh;
-		if (before != 0 && (int64_t)(before + interval / 2 - soonest) > 0)
-			soonest = before + interval / 2;
+		if (before != 0 && (int64_t)(halfway_after(before) - soonest) > 0)
+			soonest = halfway_after(before);
 		recent[seq % RECENT].refresh = refresh_after(soonest);
 	}
 }
 
-static void trouble(uint64_t seq)
+// A frame was late: the next ones are a burst.
+static void trouble(void)
 {
-	if (seq + 1 + BURST_FRAMES > burst_until)
-		burst_until = seq + 1 + BURST_FRAMES;
+	burst_until = frame_seq + BURST_FRAMES;
 }
 
 // A frame reached the screen at shown (seconds, 0 if it never did). refresh is
-// the refresh it was meant for, and counts says it was due to start the
-// normal lead before that, not in a burst. This is called on a Metal thread.
-static void frame_shown(uint64_t gen, uint64_t seq, uint64_t refresh, bool counts, double shown)
+// the refresh it was meant for, and burst says it was due to start
+// lead_burst before that, not lead. This is called on a Metal thread.
+static void frame_shown(uint64_t gen, uint64_t seq, uint64_t refresh, bool burst, double shown)
 {
 	if (shown <= 0)
 		return;
@@ -252,18 +300,22 @@ static void frame_shown(uint64_t gen, uint64_t seq, uint64_t refresh, bool count
 		os_unfair_lock_unlock(&lock);
 		return;
 	}
-	bool missed = at > refresh + interval / 2;
+	bool missed = at > halfway_after(refresh);
 	// A frame outside a burst that missed its refresh means the next one
 	// should start earlier, unless it only waited behind the frame before it,
 	// which missed. Every 2000 frames, they start a little later, so the lead
 	// settles where about one frame in 2000 misses.
-	if (missed && counts && !last_missed)
+	// In a burst, every miss counts: with a busy GPU, each frame waits behind
+	// the one before it, until they start early enough to keep it busy.
+	if (missed && burst)
+		lead_burst = lead_burst + 4 * step < burst_max ? lead_burst + 4 * step : burst_max;
+	else if (missed && !last_missed)
 		lead = lead + step < lead_max ? lead + step : lead_max;
 	if (++shown_count % 2000 == 0)
 		lead = lead > lead_min + step ? lead - step : lead_min;
 	last_missed = missed;
 	if (missed)
-		trouble(frame_seq);
+		trouble();
 	os_unfair_lock_unlock(&lock);
 }
 
@@ -291,21 +343,13 @@ static id paced_next_drawable(id layer, SEL selector)
 	if (bridgeplay_limit_on()) {
 		// Bridgeplay's limit took over: give the game's sync setting back,
 		// so that Bridgeplay sees what the game asked for, not the pacer.
-		int give_back = -1;
-		os_unfair_lock_lock(&lock);
-		if (owns_sync && (const void *)layer == paced_layer) {
-			owns_sync = false;
-			give_back = game_sync;
-		}
-		os_unfair_lock_unlock(&lock);
-		if (give_back >= 0)
-			set_display_sync(layer, sel_registerName("setDisplaySyncEnabled:"), give_back);
+		hold_sync(layer, false);
 		return next_drawable(layer, selector);
 	}
 	uint64_t target = 0, refresh = 0, gen = 0, seq = 0;
 	double area = drawable_area(layer);
-	bool paced = false, counts = false, log_rate = false;
-	int give_back = -1;
+	unsigned long count = drawable_count(layer);
+	bool paced = false, burst = false, log_rate = false;
 	os_unfair_lock_lock(&lock);
 	// Read under the lock, so that it's never before a time another thread
 	// stored.
@@ -315,12 +359,11 @@ static id paced_next_drawable(id layer, SEL selector)
 	if ((const void *)layer != paced_layer && paced_layer != NULL && now - paced_last < ticks(1.0) &&
 	    area <= paced_area) {
 		os_unfair_lock_unlock(&lock);
+		hold_sync(layer, false);
 		return next_drawable(layer, selector);
 	}
 	if ((const void *)layer != paced_layer) {
 		paced_layer = (const void *)layer;
-		owns_sync = false;
-		game_sync = -1;
 		screen_asked = 0;
 		start_over();
 	}
@@ -328,27 +371,30 @@ static id paced_next_drawable(id layer, SEL selector)
 	paced_last = now;
 	// Follow the window to another display, every few seconds or once AppKit
 	// says that the screen changed.
-	if (fixed_fps <= 0 && !screen_pending && (screen_asked == 0 || now - screen_asked > ticks(3.0))) {
+	if (!screen_pending && (screen_asked == 0 || now - screen_asked > ticks(3.0))) {
 		screen_pending = true;
 		screen_asked = now;
 		dispatch_async_f(dispatch_get_main_queue(), (void *)CFRetain((CFTypeRef)layer), read_screen);
 	}
-	double hz = fixed_fps > 0 ? fixed_fps : display_hz;
+	double hz = display_hz;
 	if (hz >= 24 && hz <= 500) {
-		paced = owns_sync = true;
-		if (hz != logged_hz) {
+		paced = true;
+		if (hz != logged_hz || count != drawables) {
+			log_rate = hz != logged_hz;
 			logged_hz = hz;
-			log_rate = true;
+			drawables = count;
 			start_over();
 			interval = ticks(1.0 / hz);
 		}
 		if (lead == 0) {
-			// Below two refreshes, so that with three drawables one is free.
-			lead_burst = ticks(0.017);
-			if (lead_burst > 2 * interval - step)
-				lead_burst = 2 * interval - step;
-			lead_min = ticks(0.008) < lead_burst ? ticks(0.008) : lead_burst;
+			// Below two refreshes with three drawables, or one with two, so
+			// that a drawable is free.
+			burst_max = (drawables < 3 ? 1 : 2) * interval - step;
+			burst_min = ticks(0.017) < burst_max ? ticks(0.017) : burst_max;
+			lead_min = ticks(0.008) < burst_max ? ticks(0.008) : burst_max;
 			lead_max = interval > lead_min ? interval : lead_min;
+			if (lead_max > burst_max)
+				lead_max = burst_max;
 			lead = interval / 2 > lead_min ? interval / 2 : lead_min;
 			late_max = ticks(0.0015);
 			// Only shorter for displays over about 275 Hz.
@@ -359,7 +405,7 @@ static id paced_next_drawable(id layer, SEL selector)
 		// A refresh can be reported a little ahead of now.
 		if (last_refresh != 0 && (int64_t)(now - last_refresh) >= (int64_t)ticks(0.25))
 			lose_refreshes();
-		bool known = fixed_fps <= 0 && last_refresh != 0 && last_refresh < now + interval;
+		bool known = last_refresh != 0 && last_refresh < now + interval;
 		if (!known) {
 			// Slots just follow on.
 			target = last_slot && now <= last_slot + interval ? last_slot + interval : now;
@@ -370,38 +416,35 @@ static id paced_next_drawable(id layer, SEL selector)
 			// away.
 			uint64_t before = recent[(frame_seq + RECENT - 1) % RECENT].refresh;
 			uint64_t soonest = refresh_after(now + need);
+			// The next burst starts afresh, but never later than other frames.
+			if (frame_seq >= burst_until)
+				lead_burst = burst_min;
+			if (lead_burst < lead)
+				lead_burst = lead;
 			if (before != 0) {
-				refresh = refresh_after(before + interval / 2);
+				refresh = refresh_after(halfway_after(before));
 				uint64_t ahead = frame_seq < burst_until ? lead_burst : lead;
 				if ((int64_t)(now - (refresh - ahead)) > (int64_t)late_max)
-					trouble(frame_seq);
+					trouble();
 			}
-			bool burst = frame_seq < burst_until;
-			bool too_late = before == 0 || (int64_t)(soonest - refresh) > (int64_t)(interval / 2);
+			burst = frame_seq < burst_until;
+			bool too_late = before == 0 || (int64_t)(soonest - halfway_after(refresh)) > 0;
 			if (too_late)
 				refresh = soonest;
 			target = refresh - (burst ? lead_burst : lead);
 			if (too_late && target > now)
 				target = now;
-			counts = !burst;
 		}
 		last_slot = target;
 		gen = generation;
 		seq = frame_seq++;
 		recent[seq % RECENT].begun = target > now ? target : now;
 		recent[seq % RECENT].refresh = refresh ? refresh : target + lead;
-	} else if (owns_sync) {
-		owns_sync = false;
-		give_back = game_sync;
 	}
 	os_unfair_lock_unlock(&lock);
 	if (log_rate)
 		fprintf(stderr, "justonmac pacer: pacing at %.2f Hz\n", hz);
-	SEL sync = sel_registerName("setDisplaySyncEnabled:");
-	if (give_back >= 0)
-		set_display_sync(layer, sync, give_back);
-	else if (paced && !((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("displaySyncEnabled")))
-		set_display_sync(layer, sync, YES);
+	hold_sync(layer, paced);
 	// A signal can end the wait early.
 	while (target > mach_absolute_time() && mach_wait_until(target) == KERN_ABORTED)
 		;
@@ -412,7 +455,7 @@ static id paced_next_drawable(id layer, SEL selector)
 		uint64_t got = mach_absolute_time();
 		if (gen == generation && seq + RECENT > frame_seq) {
 			if ((int64_t)(got - target) > (int64_t)late_max)
-				trouble(seq);
+				trouble();
 			recent[seq % RECENT].begun = got;
 			follow(seq);
 		}
@@ -421,7 +464,7 @@ static id paced_next_drawable(id layer, SEL selector)
 	SEL handler = sel_registerName("addPresentedHandler:");
 	if (paced && drawable != nil && class_respondsToSelector(object_getClass(drawable), handler)) {
 		void (^shown)(id) = ^(id presented) {
-			frame_shown(gen, seq, refresh, counts,
+			frame_shown(gen, seq, refresh, burst,
 				    ((double (*)(id, SEL))objc_msgSend)(presented, sel_registerName("presentedTime")));
 		};
 		((void (*)(id, SEL, id))objc_msgSend)(drawable, handler, shown);
@@ -434,10 +477,10 @@ static id paced_next_drawable(id layer, SEL selector)
 static void paced_set_display_sync(id layer, SEL selector, BOOL on)
 {
 	os_unfair_lock_lock(&lock);
-	if ((const void *)layer == paced_layer) {
-		game_sync = on;
-		if (owns_sync && !atomic_load(&bridgeplay_limits))
-			on = YES;
+	if (objc_getAssociatedObject(layer, &game_sync) != nil) {
+		objc_setAssociatedObject(layer, &game_sync, (id)(on ? kCFBooleanTrue : kCFBooleanFalse),
+					 OBJC_ASSOCIATION_ASSIGN);
+		on = YES;
 	}
 	os_unfair_lock_unlock(&lock);
 	set_display_sync(layer, selector, on);
@@ -445,12 +488,6 @@ static void paced_set_display_sync(id layer, SEL selector, BOOL on)
 
 __attribute__((constructor)) static void pacer_load(void)
 {
-	const char *fps = getenv("JUSTONMAC_PACE_FPS");
-	if (fps != NULL) {
-		fixed_fps = atof(fps);
-		if (fixed_fps <= 0)
-			return;
-	}
 	Class layer = objc_getClass("CAMetalLayer");
 	Method method = layer ? class_getInstanceMethod(layer, sel_registerName("nextDrawable")) : NULL;
 	Method sync = layer ? class_getInstanceMethod(layer, sel_registerName("setDisplaySyncEnabled:")) : NULL;
