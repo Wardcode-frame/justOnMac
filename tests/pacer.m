@@ -74,11 +74,15 @@ typedef struct {
 	Drawable *drawables[DRAWABLES], *queue[DRAWABLES], *on_screen;
 	int queued, frame_count;
 	double width;
+	double hz; // What this window's display says, if it isn't the simulated one.
 	BOOL sync;
 	Frame *frames;
 }
 - (id)nextDrawable;
 - (void)setDisplaySyncEnabled:(BOOL)on;
+@end
+
+@interface Center : NSObject
 @end
 
 static struct {
@@ -92,7 +96,9 @@ static struct {
 	int layer_count;
 	dispatch_function_t main_work;
 	void *main_context;
-	int64_t main_at;
+	int64_t main_at, main_delay;
+	// What AppKit calls when a window moves to another display.
+	void (^screen_changed)(id);
 	// What the screen says about frames: how many of 100 have no time, and
 	// whether it says anything at all.
 	int no_time_percent;
@@ -133,11 +139,14 @@ static kern_return_t sim_timebase_info(mach_timebase_info_t info)
 
 static double sim_mode_rate(CGDisplayModeRef mode)
 {
-	return sim.reported_hz;
+	Layer *asked_for = sim.main_context;
+	return asked_for->hz ? asked_for->hz : sim.reported_hz;
 }
 
 static Class sim_class(const char *name)
 {
+	if (strcmp(name, "NSNotificationCenter") == 0)
+		return [Center class];
 	return sim.loaded && strcmp(name, "CAMetalLayer") == 0 ? [Layer class] : Nil;
 }
 
@@ -146,7 +155,7 @@ static void sim_async(dispatch_queue_t queue, void *context, dispatch_function_t
 	CHECK(sim.main_work == NULL, "asked for the screen twice at once");
 	sim.main_work = work;
 	sim.main_context = context;
-	sim.main_at = sim.now + 2 * MS;
+	sim.main_at = sim.now + sim.main_delay;
 }
 
 static void refresh_display(void)
@@ -262,6 +271,22 @@ static kern_return_t sim_wait_until(uint64_t target)
 }
 @end
 
+@implementation Center
++ (id)defaultCenter
+{
+	static Center *center;
+	return center ? center : (center = [[Center alloc] init]);
+}
+- (id)addObserverForName:(id)name object:(id)object queue:(id)queue usingBlock:(void (^)(id))block
+{
+	if (CFEqual(name, CFSTR("NSWindowDidChangeScreenNotification"))) {
+		CHECK(sim.screen_changed == nil, "watched the screens twice");
+		sim.screen_changed = Block_copy(block);
+	}
+	return self;
+}
+@end
+
 static Layer *new_layer(double width)
 {
 	Layer *layer = [[Layer alloc] init];
@@ -286,6 +311,7 @@ static Layer *start(double hz)
 	sim.now = 3 * 24 * 3600 * SECOND;
 	sim.next_refresh = sim.now + sim.period / 3;
 	sim.random = 1;
+	sim.main_delay = 2 * MS;
 	sim.loaded = true;
 	pacer_load();
 	return new_layer(1000);
@@ -464,6 +490,41 @@ static void recovers_from_slow_frames(void)
 	CHECK_WORST(r, 1.6);
 }
 
+static void forgets_late_frames_when_it_loses_the_refreshes(void)
+{
+	Layer *layer = start(120);
+	Game game = game_at(120, 0.7), loading = {5 * SECOND, 5 * SECOND, MS, MS};
+	play(layer, &game, 5 * SECOND);
+	// Frames queue up behind a slow one, and then the game stops for a while.
+	game.last_spike = 30 * MS;
+	game.spike_every = 240;
+	for (int i = 0; i < 500 && late_run < 30; i++)
+		draw(layer, &game);
+	CHECK(late_run == 30, "%u late frames", late_run);
+	game.spike_every = 0;
+	// Word of the last frame only comes once the game is drawing again.
+	Frame *last = &layer->frames[layer->frame_count - 1];
+	while (!last->shown)
+		run_until(sim.next_refresh);
+	layer->on_screen->tell_at = sim.now + 6 * SECOND;
+	run_until(sim.now + MS);
+	uint64_t lead_before = lead, generation_before = generation;
+	draw(layer, &loading);
+	CHECK(generation == generation_before + 1, "%llu generations", generation - generation_before);
+	CHECK(late_run == 0 && !last_missed && !skip_slot, "%u late frames", late_run);
+	layer->on_screen->tell_at = sim.now + 1;
+	run_until(sim.now + 1);
+	CHECK(late_run == 0 && !last_missed && last_refresh == 0, "old word counted");
+	CHECK(lead == lead_before, "the lead changed");
+	// The refreshes are found again, and lost only once.
+	play(layer, &game, SECOND / 10);
+	CHECK(last_refresh != 0, "the refreshes are still lost");
+	Result r = measured("after a stop", layer, play(layer, &game, 10 * SECOND));
+	CHECK_FPS(r, 119.5);
+	CHECK_WORST(r, 1.1);
+	CHECK(generation == generation_before + 1, "%llu generations", generation - generation_before);
+}
+
 static void learns_when_to_start(void)
 {
 	// A last step longer than the first lead, half a refresh. Few frames miss
@@ -547,6 +608,50 @@ static void follows_the_window_to_other_displays(void)
 	CHECK_WORST(r, 1.1);
 }
 
+static void notices_a_new_display_at_once(void)
+{
+	Layer *layer = start(120);
+	Game game = game_at(120, 0.7);
+	play(layer, &game, 10 * SECOND);
+	double rates[] = {60, 120};
+	for (int i = 0; i < 2; i++) {
+		// The pacer has only just asked, so it won't again for three seconds.
+		for (uint64_t asked = screen_asked; screen_asked == asked;)
+			draw(layer, &game);
+		play(layer, &game, SECOND / 10);
+		set_display(rates[i]);
+		sim.screen_changed(nil);
+		play(layer, &game, SECOND / 20);
+		CHECK(logged_hz == rates[i], "still at %.2f Hz", logged_hz);
+		play(layer, &game, SECOND);
+		Result r = measured("moved", layer, play(layer, &game, SECOND));
+		CHECK_FPS(r, rates[i] * 0.995);
+		CHECK_WORST(r, 1.1);
+	}
+}
+
+static void ignores_the_display_of_an_earlier_window(void)
+{
+	Layer *small = start(120);
+	Game game = game_at(120, 0.7);
+	play(small, &game, SECOND);
+	// The main thread is busy, and a larger window opens before it says that
+	// the first one is on another display now.
+	sim.main_delay = SECOND / 10;
+	small->hz = 60;
+	while (!sim.main_work)
+		draw(small, &game);
+	Layer *large = new_layer(2000);
+	for (int i = 0; i < 100; i++) {
+		draw(large, &game);
+		CHECK(logged_hz == 120, "frame %d is paced at %.2f Hz", i, logged_hz);
+	}
+	// Its own display still counts.
+	large->hz = 60;
+	play(large, &game, 4 * SECOND);
+	CHECK(logged_hz == 60, "still at %.2f Hz", logged_hz);
+}
+
 static void paces_only_the_largest_window(void)
 {
 	Layer *small = start(120);
@@ -591,9 +696,12 @@ static const struct {
 	{"holds a fast game to the display", holds_a_fast_game_to_the_display},
 	{"never holds a slow game back", never_holds_a_slow_game_back},
 	{"recovers from slow frames", recovers_from_slow_frames},
+	{"forgets late frames when it loses the refreshes", forgets_late_frames_when_it_loses_the_refreshes},
 	{"learns when to start", learns_when_to_start},
 	{"keeps going without word from the screen", keeps_going_without_word_from_the_screen},
 	{"follows the window to other displays", follows_the_window_to_other_displays},
+	{"notices a new display at once", notices_a_new_display_at_once},
+	{"ignores the display of an earlier window", ignores_the_display_of_an_earlier_window},
 	{"paces only the largest window", paces_only_the_largest_window},
 	{"holds a fixed rate", holds_a_fixed_rate},
 };

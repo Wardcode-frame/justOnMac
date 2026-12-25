@@ -42,8 +42,8 @@ static uint64_t paced_last, last_slot, screen_asked;
 static double fixed_fps, logged_hz;
 // The refresh rate of the display the game's window is on, read on the main
 // thread. 0 until it's known.
-static _Atomic double display_hz;
-static _Atomic int screen_pending;
+static double display_hz;
+static bool screen_pending;
 // Set once Bridgeplay's own frame limit has been turned on, from its in-game
 // sidebar. From then on, Bridgeplay's limit is the only one, even if it's
 // turned off again.
@@ -53,8 +53,8 @@ static void (*bridgeplay_probe)(int *, double *, int *, int *);
 // What the screen said. All times are mach_absolute_time ticks.
 // last_refresh: the latest refresh a frame was shown at.
 // lead: how long before its refresh a frame's last step starts.
-// generation: bumped when the window or the rate changes, so that word of
-// frames from before doesn't count.
+// generation: bumped when the window or the rate changes, or the refreshes are
+// lost, so that word of frames from before doesn't count.
 static uint64_t last_refresh, lead, lead_min, lead_max, step, interval;
 static uint64_t generation, frame_seq, newest_seen, settle_until;
 static uint64_t shown_count;
@@ -100,11 +100,33 @@ static id layer_window(id layer)
 	return nil;
 }
 
+// Has the next frame ask for the screen again as soon as a window moves to
+// another one, or a display's settings change. AppKit says so on the main
+// thread. Asking every few seconds is only for what this misses.
+static void watch_screens(void)
+{
+	static bool watching;
+	SEL add = sel_registerName("addObserverForName:object:queue:usingBlock:");
+	id center = send((id)objc_getClass("NSNotificationCenter"), "defaultCenter");
+	if (watching || center == nil || !class_respondsToSelector(object_getClass(center), add))
+		return;
+	watching = true;
+	CFStringRef names[] = {CFSTR("NSWindowDidChangeScreenNotification"),
+			       CFSTR("NSApplicationDidChangeScreenParametersNotification")};
+	for (int i = 0; i < 2; i++)
+		((id (*)(id, SEL, id, id, id, id))objc_msgSend)(center, add, (id)names[i], nil, nil, (id) ^(id note) {
+			os_unfair_lock_lock(&lock);
+			screen_asked = 0;
+			os_unfair_lock_unlock(&lock);
+		});
+}
+
 // AppKit is only safe on the main thread. The game's window is on its own
 // screen, which can differ from the main display. Wine makes the application;
 // this only reads it, so that nothing here makes one first.
 static void read_screen(void *layer)
 {
+	watch_screens();
 	double hz = 0;
 	id window = layer_window((id)layer);
 	if (window == nil) {
@@ -129,8 +151,13 @@ static void read_screen(void *layer)
 		hz = (double)((long (*)(id, SEL))objc_msgSend)(screen, fps);
 	if (hz <= 0)
 		hz = display_mode_hz(CGMainDisplayID());
-	atomic_store(&display_hz, hz);
-	atomic_store(&screen_pending, 0);
+	os_unfair_lock_lock(&lock);
+	screen_pending = false;
+	// Another window can be paced by now, maybe on another display. The next
+	// frame asks again for that one.
+	if (layer == paced_layer)
+		display_hz = hz;
+	os_unfair_lock_unlock(&lock);
 	CFRelease(layer);
 }
 
@@ -196,14 +223,22 @@ static void frame_shown(uint64_t gen, uint64_t seq, uint64_t refresh, bool count
 	os_unfair_lock_unlock(&lock);
 }
 
-// Forgets what the screen said, for a new window or rate.
-static void start_over(void)
+// Forgets where the refreshes are and which frames missed them. The lead still
+// fits the game, so it stays.
+static void lose_refreshes(void)
 {
 	generation++;
-	last_slot = last_refresh = 0;
+	last_refresh = 0;
 	newest_seen = settle_until = 0;
 	late_run = 0;
 	last_missed = skip_slot = false;
+}
+
+// Forgets everything the screen said, for a new window or rate.
+static void start_over(void)
+{
+	lose_refreshes();
+	last_slot = 0;
 	lead = 0;
 }
 
@@ -256,13 +291,14 @@ static id paced_next_drawable(id layer, SEL selector)
 	}
 	paced_area = area;
 	paced_last = now;
-	// Follow the window to another display every few seconds.
-	if (fixed_fps <= 0 && (screen_asked == 0 || now - screen_asked > ticks(3.0)) &&
-	    !atomic_exchange(&screen_pending, 1)) {
+	// Follow the window to another display, every few seconds or once AppKit
+	// says that the screen changed.
+	if (fixed_fps <= 0 && !screen_pending && (screen_asked == 0 || now - screen_asked > ticks(3.0))) {
+		screen_pending = true;
 		screen_asked = now;
 		dispatch_async_f(dispatch_get_main_queue(), (void *)CFRetain((CFTypeRef)layer), read_screen);
 	}
-	double hz = fixed_fps > 0 ? fixed_fps : atomic_load(&display_hz);
+	double hz = fixed_fps > 0 ? fixed_fps : display_hz;
 	if (hz >= 24 && hz <= 500) {
 		paced = owns_sync = true;
 		if (hz != logged_hz) {
@@ -281,8 +317,9 @@ static id paced_next_drawable(id layer, SEL selector)
 		// The refreshes are only known from frames shown in the last quarter
 		// second, and only matter at the display's own rate.
 		// A refresh can be reported a little ahead of now.
-		bool known = fixed_fps <= 0 && last_refresh != 0 && last_refresh < now + interval &&
-			     (int64_t)(now - last_refresh) < (int64_t)ticks(0.25);
+		if (last_refresh != 0 && (int64_t)(now - last_refresh) >= (int64_t)ticks(0.25))
+			lose_refreshes();
+		bool known = fixed_fps <= 0 && last_refresh != 0 && last_refresh < now + interval;
 		if (!known) {
 			// Slots just follow on.
 			target = last_slot && now <= last_slot + interval ? last_slot + interval : now;
