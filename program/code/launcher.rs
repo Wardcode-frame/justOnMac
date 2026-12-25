@@ -1165,6 +1165,7 @@ impl Launch {
         if let Ok(command) = fs::read(&record)
             && parse(&command).is_some()
             && self.drew_since(began)
+            && !shows_crash(&self.wine_log())
             && let Some(key) = self.launch_key()
             && key_at_start == Some(Some(key.clone()))
         {
