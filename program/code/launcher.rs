@@ -657,7 +657,8 @@ impl Launch {
         let wine = engine.join("lib/wine");
         let backends = engine.join("lib/notproton-backends");
         let external = engine.join("lib/external");
-        let app = support.join(format!("launchers/{GAME_ID}/Just Cause 3.app/Contents"));
+        let bundle = support.join(format!("launchers/{GAME_ID}/Just Cause 3.app"));
+        let app = bundle.join("Contents");
         let system = data.join("pfx/drive_c/windows/system32");
         let mut files = vec![
             PathBuf::from("/System/Library/CoreServices/SystemVersion.plist"),
@@ -769,6 +770,21 @@ impl Launch {
             &wine.join("x86_64-unix/ntdll.so"),
         );
         key += &format!("ntdll.so linked: {is_linked}\n{}\n", self.cpp_runtimes());
+        // Bridgeplay puts back any of the app's links that are missing or lead
+        // elsewhere.
+        let mut in_app = Vec::new();
+        if bundle.exists() {
+            add_files_inside(&bundle, &mut in_app).ok()?;
+        }
+        for path in in_app {
+            if let Ok(target) = fs::read_link(&path) {
+                key += &format!("{path:?} {target:?}\n");
+            }
+        }
+        // Bridgeplay's note of where drive S: leads doesn't show whether it
+        // still does. The library's own files change too often to include.
+        let drive = fs::read_link(data.join("pfx/dosdevices/s:"));
+        key += &format!("S: {:?}\n", drive.map_err(|error| error.kind()));
         // Bridgeplay only reads the first line, the graphics it uses. The
         // second says why it chose them, and each install check changes it.
         let backend = data.join("notproton-backend");
@@ -803,6 +819,7 @@ impl Launch {
             .iter()
             .any(|waiting| fs::symlink_metadata(waiting).is_ok())
             || !has_core_files(&pfx)
+            || !has_profile(&pfx)
     }
 
     /// Whether Bridgeplay's last launch of the game ended in one of the ways
@@ -939,13 +956,11 @@ impl Launch {
         // Close anything the game left running, as Bridgeplay does.
         self.close_wine(recorded, server.as_deref());
         self.log("ended");
-        // Closing Wine after the game quits hides how the game ended, so a
-        // short game only counts if it ended by itself without an error.
+        let code = exit_code(status);
         let ended_well = was_stopped
             || STOP.load(Ordering::Relaxed)
-            || started.elapsed() >= SHORT_GAME
-            || (!game_quit && status.success());
-        Ok(Some((exit_code(status), ended_well)))
+            || ended_well(code, started.elapsed(), game_quit);
+        Ok(Some((code, ended_well)))
     }
 
     fn closing_lock(&self) -> io::Result<fs::File> {
@@ -1298,6 +1313,18 @@ pub fn drew_after(log: &str, milliseconds: u128) -> bool {
         .any(|time| time >= milliseconds)
 }
 
+/// Whether a game that Steam didn't stop ended well. As in Bridgeplay, some exit
+/// codes always mean a crash: Windows errors, and signals such as 139. They
+/// don't include the signals that close a program. Closing Wine can hide how the
+/// game ended, so if this launcher closed it, a short game doesn't count.
+pub fn ended_well(code: i32, ran: Duration, closed_wine: bool) -> bool {
+    let crashed = matches!(
+        code,
+        3 | 5 | 9 | 23 | 29 | 53 | 66 | 99 | 116 | 253 | 132 | 133 | 134 | 136 | 138 | 139
+    );
+    !crashed && (ran >= SHORT_GAME || (!closed_wine && code == 0))
+}
+
 /// Variables such as SteamAppId and SteamUser, but not STEAM_COMPAT_APP_ID.
 fn from_steam(name: &OsStr) -> bool {
     name.as_bytes().starts_with(b"Steam")
@@ -1506,6 +1533,15 @@ fn has_core_files(pfx: &Path) -> bool {
         })
     };
     settings && has_dlls("system32") && (!windows.join("syswow64").is_dir() || has_dlls("syswow64"))
+}
+
+/// Whether the user's folder in Wine is the one Bridgeplay sets up. Wine calls
+/// the user "crossover", and Steam keeps saves in "steamuser", so without
+/// Bridgeplay's link between them, the game wouldn't find its saves.
+fn has_profile(pfx: &Path) -> bool {
+    let users = pfx.join("drive_c/users");
+    fs::symlink_metadata(users.join("steamuser")).is_ok_and(|folder| folder.is_dir())
+        && fs::read_link(users.join("crossover")).is_ok_and(|link| link == Path::new("steamuser"))
 }
 
 /// Opens one of Bridgeplay's locks. Like Bridgeplay, this refuses anything

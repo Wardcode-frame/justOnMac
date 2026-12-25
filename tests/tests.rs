@@ -11,10 +11,12 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::time::Duration;
 use std::{env, fs, thread};
 
 use just_on_mac::launcher::{
-    Launch, block_loader_links, drew_after, environment, parse, tool_folder, vsync_value,
+    Launch, block_loader_links, drew_after, ended_well, environment, parse, tool_folder,
+    vsync_value,
 };
 use just_on_mac::*;
 
@@ -1060,6 +1062,8 @@ fn set_up_wine_files(pfx: &Path) {
     fs::create_dir_all(pfx.join("drive_c/Program Files (x86)/Steam")).unwrap();
     fs::create_dir_all(pfx.join("dosdevices")).unwrap();
     symlink("../drive_c", pfx.join("dosdevices/c:")).unwrap();
+    fs::create_dir_all(pfx.join("drive_c/users/steamuser")).unwrap();
+    symlink("steamuser", pfx.join("drive_c/users/crossover")).unwrap();
     for name in ["system.reg", "user.reg", "userdef.reg"] {
         write(&pfx.join(name), "WINE REGISTRY Version 2\n");
     }
@@ -1749,6 +1753,116 @@ fn restored_or_unfinished_wine_files_need_bridgeplay() {
 }
 
 #[test]
+fn wine_files_without_bridgeplays_user_folder_need_it() {
+    let mac = FakeMac::new();
+    let wine = FakeWine::new(&mac);
+    let users = wine.data.join("pfx/drive_c/users");
+    let (link, folder) = (users.join("crossover"), users.join("steamuser"));
+    let saved = save_command(&wine.start, &wine.command);
+    let matches = || wine.start.matching(&saved).is_some();
+    // Saving a game changes nothing.
+    write(&folder.join("Documents/save"), "");
+    assert!(matches());
+
+    // Without the link, Wine would make a new folder with no saves in it.
+    fs::remove_file(&link).unwrap();
+    assert!(!matches());
+    fs::create_dir(&link).unwrap();
+    assert!(!matches());
+    fs::remove_dir(&link).unwrap();
+    symlink("Public", &link).unwrap();
+    assert!(!matches());
+    fs::remove_file(&link).unwrap();
+    symlink("steamuser", &link).unwrap();
+    assert!(matches());
+
+    let moved = mac.home.join("moved");
+    fs::rename(&folder, &moved).unwrap();
+    assert!(!matches());
+    symlink(&moved, &folder).unwrap();
+    assert!(!matches());
+}
+
+/// Checks that the saved command isn't used if `link` is missing or leads
+/// elsewhere, and is used again once it's back.
+fn assert_link_matters(wine: &FakeWine, link: &Path) {
+    let saved = save_command(&wine.start, &wine.command);
+    let matches = || wine.start.matching(&saved).is_some();
+    let target = fs::read_link(link).unwrap();
+    assert!(matches(), "{}", link.display());
+    fs::remove_file(link).unwrap();
+    assert!(!matches(), "{}", link.display());
+    symlink("/elsewhere", link).unwrap();
+    assert!(!matches(), "{}", link.display());
+    fs::remove_file(link).unwrap();
+    symlink(target, link).unwrap();
+    assert!(matches(), "{}", link.display());
+}
+
+#[test]
+fn a_changed_link_in_the_games_app_needs_bridgeplay() {
+    let mac = FakeMac::new();
+    let wine = FakeWine::new(&mac);
+    let support = &mac.paths.bridgeplay_data;
+    let engine = support.join("runners/crossover-winecx-11.17/CrossOver");
+    let app = support.join("launchers/225540/Just Cause 3.app");
+    fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
+    let links = [
+        ("Contents/MacOS/x86_64-windows", "lib/wine/x86_64-windows"),
+        ("Contents/MacOS/win32u.so", "lib/wine/x86_64-unix/win32u.so"),
+        ("share", "share"),
+    ];
+    for (link, target) in links {
+        symlink(engine.join(target), app.join(link)).unwrap();
+    }
+    for (link, _) in links {
+        assert_link_matters(&wine, &app.join(link));
+    }
+}
+
+#[test]
+fn a_changed_game_drive_needs_bridgeplay() {
+    let mac = FakeMac::new();
+    let mut wine = FakeWine::new(&mac);
+    let library = mac.home.join("game-drive");
+    fs::create_dir(&library).unwrap();
+    // Bridgeplay's note stays the same throughout.
+    let note = wine.data.join("notproton-game-drive");
+    write(&note, library.to_str().unwrap());
+    let drive = wine.data.join("pfx/dosdevices/s:");
+    symlink(&library, &drive).unwrap();
+    assert_link_matters(&wine, &drive);
+
+    // A new file in the library doesn't matter, nor does whether Steam lists it.
+    let saved = save_command(&wine.start, &wine.command);
+    write(&library.join("new"), "");
+    assert!(wine.start.matching(&saved).is_some());
+    let list = OsString::from("STEAM_COMPAT_LIBRARY_PATHS");
+    wine.start.env.insert(list, library.into());
+    assert!(wine.start.matching(&saved).is_some());
+}
+
+#[test]
+fn a_crash_counts_however_long_the_game_ran() {
+    let short = Duration::from_secs(59);
+    let long = Duration::from_secs(60);
+    // Signals such as 139, and Windows errors such as 5.
+    for code in [139, 138, 134, 5] {
+        for closed_wine in [false, true] {
+            assert!(!ended_well(code, long, closed_wine), "{code}");
+            assert!(!ended_well(code, short, closed_wine), "{code}");
+        }
+    }
+    // Closing Wine can end it with these, whatever the game did.
+    for code in [0, 1, 131, 137, 143] {
+        assert!(ended_well(code, long, true), "{code}");
+        assert!(!ended_well(code, short, true), "{code}");
+    }
+    assert!(ended_well(0, short, false));
+    assert!(!ended_well(1, short, false));
+}
+
+#[test]
 fn keeps_wine_from_starting_the_game_outside_its_app() {
     let mac = FakeMac::new();
     let app = mac.home.join("game.app/Contents/MacOS");
@@ -2269,7 +2383,7 @@ fn reads_another_programs_wine_prefix() {
         if found.contains(&wanted) {
             break;
         }
-        thread::sleep(std::time::Duration::from_millis(20));
+        thread::sleep(Duration::from_millis(20));
     }
     child.kill().unwrap();
     child.wait().unwrap();
