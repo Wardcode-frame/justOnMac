@@ -370,12 +370,13 @@ fn changes(
         changes += "
 - Add a faster launcher to Steam, or update it, and set Steam to use it for
   this game. If you've chosen a tool for this game yourself, that isn't
-  changed. For smoother busy scenes, the launcher turns off the game's own
-  VSync once, after the game first saves its settings. You can turn it back
-  on in the game's options. To use less CPU, it also holds the frame rate to
-  the display's refresh rate on every launch. A frame limit you've chosen
-  yourself in Bridgeplay is kept. If you turn the limit off, the screen may
-  tear a little.";
+  changed. To use less CPU, the launcher holds the frame rate to the
+  display's refresh rate on every launch. It keeps display sync on, so the
+  screen doesn't tear, and times frames to reach the screen sooner. A frame
+  limit you've chosen yourself in Bridgeplay is kept. If you turn the limit
+  off, the screen may tear a little. For smoother busy scenes without the
+  limit, the launcher also turns off the game's own VSync once, after the game
+  first saves its settings. You can turn it back on in the game's options.";
     }
     changes
 }

@@ -4,8 +4,10 @@
 //! Bridgeplay then sets up Wine twice, once for that check and once for the
 //! game, even if nothing has changed. After Bridgeplay has started the game
 //! successfully, this skips a check that already passed, and runs the same
-//! final command that Bridgeplay used. If anything that could change that
-//! command is different, Bridgeplay does all of its usual steps instead.
+//! final command that Bridgeplay used. If the game crashed last time, or
+//! anything that Bridgeplay would change or repair is different, such as the
+//! Wine files, the app's links or drive S:, Bridgeplay does all of its usual
+//! steps instead.
 //!
 //! Steam runs this as a compatibility tool: `run <verb> <program> ...`
 
@@ -189,15 +191,21 @@ impl Launch {
     /// game drew about 220 FPS on a 120 Hz display. Holding it to the display's
     /// refresh rate cut its CPU use in the opening by about 40%.
     ///
-    /// Bridgeplay's own frame limit can do that too. justOnMac's frame pacer
-    /// waits for each frame's slot before the game asks for its next drawable.
-    /// It keeps display sync on while it paces, so it works whatever the user
-    /// chose for Bridgeplay's VSync.
+    /// Bridgeplay's own frame limit can do that too, but it lets finished
+    /// frames queue for the screen. justOnMac's frame pacer times each frame
+    /// for the refresh it's meant for, so frames reach the screen much sooner.
+    /// The queue also hid late frames, so a few more of them show. After one,
+    /// the pacer starts frames about two refreshes ahead for a few seconds, to
+    /// hide the next. The release notes have the measurements.
+    ///
+    /// The pacer keeps display sync on, so the picture doesn't tear, and it's
+    /// used whatever the user chose for Bridgeplay's VSync.
     ///
     /// This keeps any frame limit the user chose for Bridgeplay, including
     /// turning the limit off. Bridgeplay's limit is used instead of the pacer
     /// with frame generation or sustained performance, or if the pacer can't
-    /// be saved.
+    /// be saved. If the user turns on a limit in Bridgeplay's sidebar while
+    /// playing, the pacer stands down.
     pub fn with_frame_pacer(mut self) -> Self {
         let starts_game = self
             .args
@@ -359,11 +367,12 @@ impl Launch {
         settings
     }
 
-    /// Turns off the game's own VSync once. With it on, any frame that misses
-    /// the display's refresh waits for the next one, so busy scenes drop
-    /// towards half the refresh rate. This happens the first time the game has
-    /// saved its settings. If the user turns it back on in the game's options,
-    /// it stays on.
+    /// Turns off the game's own VSync once, the first time the game has saved
+    /// its settings. This matters if the user turns the frame limit off: with
+    /// VSync on, any frame that misses the display's refresh then waits for the
+    /// next one, so busy scenes drop towards half the refresh rate. The pacer
+    /// and Bridgeplay's limit keep display sync on either way. If the user
+    /// turns the game's VSync back on in its options, it stays on.
     pub fn turn_off_game_vsync(&self) {
         let done = self.tool.join("game-vsync-off");
         let settings = self.data().join(

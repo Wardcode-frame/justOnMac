@@ -3,13 +3,23 @@
 Sets up the Steam version of Just Cause 3 to run on Apple Silicon Macs with
 macOS 26 or later. Then just press **Play** in Steam.
 
-**New in v0.4.2:** smoother play. The game is still held to your display's
-refresh rate, but without VSync, so a frame that runs a little late no
-longer waits for the next refresh. In the game's opening battle on our M5
-Pro, frames that missed a refresh fell by about 90%, and the 1% low FPS
-rose from about 67 to 99. To turn the limit off, add
-`BRIDGEPLAY_FPS_LIMIT_OFF=1 %command%` to the game's launch options in Steam.
-See the [release notes](https://github.com/JosiahHands/justOnMac/releases/latest).
+**New in v0.4.2:** frames reach the screen much sooner. The game is still held
+to your display's refresh rate without tearing, but finished frames no longer
+wait in a long queue. The cost is that a few more frames repeat. In the game's
+opening on our M5 Pro with a 120 Hz display:
+
+| | v0.4.1 | v0.4.2 |
+|---|---|---|
+| Time for a frame to reach the screen, typical | 32.8 ms | **7.1 ms** |
+| Repeated frames, per minute | **0.1** | 2.6 |
+| 1% low FPS, on the screen | **119.6** | 115.0 |
+| 0.1% low FPS, on the screen | **116.4** | 83.8 |
+| Average FPS | 120.0 | 119.9 |
+
+To turn the limit off, add `BRIDGEPLAY_FPS_LIMIT_OFF=1 %command%` to the game's
+launch options in Steam. The screen may then tear a little. The
+[release notes](https://github.com/JosiahHands/justOnMac/releases/latest) say
+how this was measured, and how to go back to v0.4.1's frame limit.
 
 ## Install
 
