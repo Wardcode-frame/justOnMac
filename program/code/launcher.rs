@@ -13,6 +13,7 @@ use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString, c_int};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::Write;
+use std::os::macos::fs::MetadataExt as _;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
@@ -399,10 +400,11 @@ impl Launch {
             return Ok(0);
         }
         let _ = fs::remove_file(&saved);
+        let folder = self.check_folder();
         let status = self
-            .bridgeplay_command(&self.bridgeplay)
+            .bridgeplay_command(&folder)
             .status()
-            .map_err(|error| failed("run", &self.bridgeplay, error))?;
+            .map_err(|error| failed("run", &folder, error))?;
         if let Some(key) = key
             && status.success()
         {
@@ -411,9 +413,25 @@ impl Launch {
         Ok(exit_code(status))
     }
 
+    /// The tool to run the install check with. Bridgeplay skips steps that its
+    /// last run already did, but only if that run used the same script. The
+    /// game uses the copy, so the check does too. Bridgeplay also shares a
+    /// template for new Wine files between games, and makes it again if the
+    /// script is different, so its own script sets those up.
+    fn check_folder(&self) -> PathBuf {
+        let is_set_up = self.data().join("pfx/system.reg").is_file() && !self.bridgeplay_has_work();
+        is_set_up
+            .then(|| self.copy_bridgeplay())
+            .flatten()
+            .unwrap_or_else(|| self.bridgeplay.clone())
+    }
+
     /// Steam waits about a second before it starts the game. This starts Wine
     /// during that time. If Steam doesn't start the game, Wine closes by
-    /// itself. If the launch has changed, Bridgeplay closes it first.
+    /// itself. If a file has changed, Bridgeplay will start the game, and
+    /// would have to close this Wine first, so this doesn't start it. Steam's
+    /// settings for the game aren't known yet. If those have changed,
+    /// Bridgeplay closes it.
     fn start_wine_early(&self) {
         if self.bridgeplay_has_work() {
             return;
@@ -432,6 +450,12 @@ impl Launch {
         if value("WINEPREFIX") != Some(self.data().join("pfx")) {
             return;
         }
+        let game = recorded.command.iter().find(|arg| is_game(arg));
+        let files = game.and_then(|game| self.files_key(Path::new(game)));
+        if !files.is_some_and(|files| saved.starts_with(files.as_bytes())) {
+            return;
+        }
+        self.close_check_wine(&recorded);
         let wine = wine.join("lib/wine/x86_64-unix/wine");
         let command = |program: &Path| {
             let mut command = Command::new(program);
@@ -483,6 +507,7 @@ impl Launch {
         self.turn_off_game_vsync();
         let saved = self.tool.join("launch");
         if let Some(recorded) = fs::read(&saved).ok().and_then(|data| self.matching(&data)) {
+            self.close_check_wine(&recorded);
             let began = SystemTime::now();
             let status = self.start_directly(&recorded)?;
             // It's only reliable if the game draws something, so let
@@ -521,6 +546,19 @@ impl Launch {
         if self.wants_full_launch() || self.bridgeplay_has_work() {
             return None;
         }
+        let mut key = self.files_key(Path::new(self.args.get(1)?))?;
+        key += &format!("{:?}\n{:?}\n", self.args, env::current_dir().ok()?);
+        for (name, value) in &self.env {
+            if affects_launch(name) {
+                key += &format!("{name:?}={value:?}\n");
+            }
+        }
+        Some(key)
+    }
+
+    /// The start of the launch key: every file that Bridgeplay's final command
+    /// depends on. The rest of the key comes from Steam when it starts `game`.
+    fn files_key(&self, game: &Path) -> Option<String> {
         let data = self.data();
         let support = &self.bridgeplay_data;
         let build = fs::read_to_string(self.bridgeplay.join("build")).ok()?;
@@ -553,7 +591,6 @@ impl Launch {
             system.join("d3d11.dll"),
             system.join("dxgi.dll"),
             system.join("nvapi64.dll"),
-            data.join("notproton-backend"),
             data.join("notproton-build"),
             data.join("notproton-msync"),
             data.join("notproton-game-drive"),
@@ -580,18 +617,17 @@ impl Launch {
         let mut key = format!("{}\n{}\n", env!("CARGO_PKG_VERSION"), env::consts::ARCH);
         key += &folder_id(&data.join("pfx"))?;
         // Adding or removing a file here, such as a mod, changes its folder.
-        let game = Path::new(self.args.get(1)?).parent()?;
+        key += &file_id(game.parent()?);
         key += &file_id(game);
-        key += &file_id(Path::new(self.args.get(1)?));
         for file in files {
             key += &file_id(&file);
         }
-        key += &format!("{:?}\n{:?}\n", self.args, env::current_dir().ok()?);
-        for (name, value) in &self.env {
-            if affects_launch(name) {
-                key += &format!("{name:?}={value:?}\n");
-            }
-        }
+        // Bridgeplay only reads the first line, the graphics it uses. The
+        // second says why it chose them, and each install check changes it.
+        let backend = data.join("notproton-backend");
+        let graphics = fs::read_to_string(&backend).ok();
+        let graphics = graphics.as_deref().and_then(|text| text.lines().next());
+        key += &format!("{backend:?} {graphics:?}\n");
         Some(key)
     }
 
@@ -625,6 +661,10 @@ impl Launch {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
+        // macOS deletes this folder when the Mac restarts.
+        if let Ok(temp) = run(Command::new("/usr/bin/getconf").arg("DARWIN_USER_TEMP_DIR")) {
+            block_loader_links(Path::new(program), Path::new(temp.trim()));
+        }
         // Only watch a game process this launch starts, not one left over.
         let old_games = self.game_processes();
         // The game could draw before this program gets to run again.
@@ -742,6 +782,27 @@ impl Launch {
                 .process_group(0)
                 .spawn();
         }
+    }
+
+    /// After an install check, Bridgeplay leaves its Wine open for the game,
+    /// and saves a note about it. It can have the check's settings instead of
+    /// the game's, such as for controllers, and only Bridgeplay's own steps
+    /// compare them. So this closes it, as Bridgeplay does if they differ.
+    fn close_check_wine(&self, recorded: &Recorded) {
+        let note = self.data().join("bridgeplay-warm-server");
+        let server = recorded.env.iter().find(|(name, _)| name == "WINESERVER");
+        let Some((_, server)) = server.filter(|_| note.exists()) else {
+            return;
+        };
+        let _ = Command::new(server)
+            .arg("-k")
+            .env_clear()
+            .envs(recorded.env.iter().map(|(name, value)| (name, value)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = fs::remove_file(note);
     }
 
     /// Starting Wine while the last session is still closing could fail or
@@ -974,6 +1035,50 @@ fn affects_launch(name: &OsStr) -> bool {
     single.contains(&name.as_ref()) || families.iter().any(|family| name.starts_with(family))
 }
 
+/// Stops Wine from starting the game from a link outside its app, which would
+/// turn off Game Mode. Wine keeps those links in a folder named after its
+/// program, so Bridgeplay makes that folder empty and read-only at each full
+/// launch, if the app holds its own copy of Wine's program. This does the same.
+pub fn block_loader_links(launcher: &Path, temp: &Path) {
+    let wine = launcher.with_file_name("wine");
+    let ntdll = launcher.with_file_name("ntdll.so");
+    let setting = format!("export WINELOADER=\"{}\"", wine.display());
+    let uses_wine = fs::read_to_string(launcher).is_ok_and(|script| script.contains(&setting));
+    // Otherwise, this is a link.
+    let holds_ntdll = fs::symlink_metadata(ntdll).is_ok_and(|file| file.is_file());
+    let Ok(file) = fs::metadata(&wine) else {
+        return;
+    };
+    if !uses_wine || !holds_ntdll {
+        return;
+    }
+    let folder = temp.join(format!(
+        "winetemp-{}-{}-{}-{}",
+        file.ino(),
+        file.size(),
+        file.mtime(),
+        file.mtime_nsec()
+    ));
+    let allow = |mode| fs::set_permissions(&folder, fs::Permissions::from_mode(mode));
+    match fs::symlink_metadata(&folder) {
+        Ok(found) if !found.is_dir() => return,
+        Ok(_) => {
+            let _ = allow(0o700);
+            for link in fs::read_dir(&folder).into_iter().flatten().flatten() {
+                let _ = fs::remove_file(link.path());
+            }
+        }
+        Err(_) => {
+            let _ = fs::create_dir(&folder);
+        }
+    }
+    let _ = allow(0o500);
+}
+
+fn is_game(arg: &OsStr) -> bool {
+    arg.as_bytes().ends_with(b"JustCause3.exe")
+}
+
 fn after_key(data: &[u8]) -> Option<&[u8]> {
     let end = data.windows(2).position(|pair| pair == b"\0\0")?;
     Some(&data[end + 2..])
@@ -1009,9 +1114,7 @@ pub fn parse(data: &[u8]) -> Option<Recorded> {
     let complete = has("WINEPREFIX") && has("WINESERVER");
     let runs_game = command.len() > 1
         && Path::new(&command[0]).is_absolute()
-        && command
-            .iter()
-            .any(|arg| arg.as_bytes().ends_with(b"JustCause3.exe"));
+        && command.iter().any(|arg| is_game(arg));
     (complete && runs_game).then_some(Recorded { env, command })
 }
 
@@ -1019,6 +1122,7 @@ pub fn parse(data: &[u8]) -> Option<Recorded> {
 /// rewrites some files whenever Steam opens, so small files are compared by
 /// what's in them. Large ones, such as Wine's libraries, are compared by
 /// their size, time and place on disk, so reading them doesn't slow the start.
+/// The disk's own number isn't included, as it can change when the Mac restarts.
 fn file_id(path: &Path) -> String {
     const SMALL: u64 = 1024 * 1024;
     match fs::metadata(path) {
@@ -1032,8 +1136,7 @@ fn file_id(path: &Path) -> String {
             Err(_) => format!("{path:?} unreadable\n"),
         },
         Ok(file) => format!(
-            "{path:?} {} {} {} {}.{}\n",
-            file.dev(),
+            "{path:?} {} {} {}.{}\n",
             file.ino(),
             file.size(),
             file.mtime(),
@@ -1046,7 +1149,12 @@ fn file_id(path: &Path) -> String {
 /// Changes only if the folder is replaced, not when its contents change.
 fn folder_id(path: &Path) -> Option<String> {
     let folder = fs::metadata(path).ok()?;
-    Some(format!("{path:?} {} {}\n", folder.dev(), folder.ino()))
+    Some(format!(
+        "{path:?} {} {}.{}\n",
+        folder.ino(),
+        folder.st_birthtime(),
+        folder.st_birthtime_nsec()
+    ))
 }
 
 fn write_private(path: &Path, data: &[u8]) -> io::Result<()> {

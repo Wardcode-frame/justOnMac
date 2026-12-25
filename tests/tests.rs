@@ -6,13 +6,15 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::{env, fs, thread};
 
-use just_on_mac::launcher::{Launch, drew_after, environment, parse, tool_folder, vsync_value};
+use just_on_mac::launcher::{
+    Launch, block_loader_links, drew_after, environment, parse, tool_folder, vsync_value,
+};
 use just_on_mac::*;
 
 const TOOL: &str = "bridgeplay-proton-winecx-11.17";
@@ -1038,6 +1040,7 @@ fn steam_cloud_needs_proton_in_the_launchers_name() {
 /// Acts like the end of Bridgeplay's script, and counts how often it runs.
 const FAKE_BRIDGEPLAY: &str = r#"
 echo "$1" >> "$STEAM_COMPAT_DATA_PATH/runs"
+echo "$0" > "$STEAM_COMPAT_DATA_PATH/script"
 [ "$1" = run ] && exit "$(cat "$STEAM_COMPAT_DATA_PATH/check-result")"
 log=/dev/null
 set -- WINEPREFIX="$STEAM_COMPAT_DATA_PATH/pfx" WINESERVER=/usr/bin/true \
@@ -1125,6 +1128,163 @@ fn skips_only_install_checks_that_passed_and_have_not_changed() {
     full.run().unwrap();
     full.run().unwrap();
     assert_eq!(runs(), 8);
+}
+
+#[test]
+fn checks_installs_with_the_same_script_as_the_game() {
+    let mac = FakeMac::new();
+    let check = [
+        Path::new("run"),
+        Path::new("/legacycompat/iscriptevaluator.exe"),
+        Path::new(r"legacycompat\list.vdf"),
+    ];
+    let launch = fake_launch(&mac, &check);
+    let data = mac.steam().join("steamapps/compatdata/225540");
+    let script = || {
+        let _ = fs::remove_file(launch.tool.join("install-check"));
+        assert_eq!(launch.run().unwrap(), 0);
+        let script = fs::read_to_string(data.join("script")).unwrap();
+        PathBuf::from(script.trim())
+    };
+    let original = launch.bridgeplay.join("run");
+    let copy = launch.tool.join("recorder").join(TOOL).join("run");
+
+    // Bridgeplay's own script sets up new Wine files, and repairs them.
+    assert_eq!(script(), original);
+    write(&data.join("pfx/system.reg"), "");
+    assert_eq!(script(), copy);
+    write(&data.join("notproton-rebuild"), "");
+    assert_eq!(script(), original);
+    fs::remove_file(data.join("notproton-rebuild")).unwrap();
+
+    // The game's copy is the same, so Bridgeplay can skip finished steps.
+    let checked = fs::read(&copy).unwrap();
+    launch.copy_bridgeplay().unwrap();
+    assert_eq!(fs::read(&copy).unwrap(), checked);
+
+    // If it can't be copied, the game uses Bridgeplay's own script too.
+    write_script(&original, r#"echo "$0" > "$STEAM_COMPAT_DATA_PATH/script""#);
+    assert_eq!(script(), original);
+}
+
+#[test]
+fn starts_wine_early_only_if_the_saved_command_can_be_used() {
+    let mac = FakeMac::new();
+    let game = game_dir(mac.steam()).join("JustCause3.exe");
+    let start = fake_launch(&mac, &[Path::new("waitforexitandrun"), &game]);
+    let check = [
+        Path::new("run"),
+        Path::new("/legacycompat/iscriptevaluator.exe"),
+        Path::new(r"legacycompat\list.vdf"),
+    ];
+    let check = fake_launch(&mac, &check);
+    let data = mac.steam().join("steamapps/compatdata/225540");
+    write(&data.join("notproton-backend"), "d3dmetal\nauto-detected\n");
+
+    let wine = mac.home.join("wine");
+    let server = wine.join("server");
+    write_script(&server, r#"echo "$1" >> "$(dirname "$0")/asked""#);
+    write_script(&wine.join("lib/wine/x86_64-unix/wine"), "");
+    let asked = || {
+        let asked = fs::read_to_string(wine.join("asked")).unwrap_or_default();
+        let _ = fs::remove_file(wine.join("asked"));
+        asked
+    };
+    let command = format!(
+        "WINEPREFIX={}\0WINESERVER={}\0CX_ROOT={}\0/usr/bin/true\0steam.exe\0{}\0",
+        data.join("pfx").display(),
+        server.display(),
+        wine.display(),
+        game.display()
+    );
+    let key = start.launch_key().unwrap();
+    let saved = [key.as_bytes(), b"\0\0", command.as_bytes()].concat();
+    fs::write(start.tool.join("launch"), saved).unwrap();
+
+    // The first check runs in full, and the rest are skipped.
+    check.run().unwrap();
+    assert_eq!(asked(), "");
+    check.run().unwrap();
+    assert_eq!(asked(), "-p30\n");
+
+    // Bridgeplay would have to close Wine if any file has changed.
+    write(&data.join("notproton-backend"), "dxmt\nauto-detected\n");
+    check.run().unwrap();
+    assert_eq!(asked(), "");
+    write(&data.join("notproton-backend"), "d3dmetal\ncarried over\n");
+    let exe = fs::read(&game).unwrap();
+    fs::write(&game, "updated").unwrap();
+    check.run().unwrap();
+    assert_eq!(asked(), "");
+    fs::write(&game, exe).unwrap();
+
+    // Wine left open by a full check has the check's settings, so it's closed
+    // before Wine starts again.
+    let note = data.join("bridgeplay-warm-server");
+    write(&note, "version=1\n");
+    check.run().unwrap();
+    assert_eq!(asked(), "-k\n-p30\n");
+    assert!(!note.exists());
+
+    // The same goes for the game.
+    write(&note, "version=1\n");
+    assert_eq!(start.run().unwrap(), 0);
+    assert!(asked().starts_with("-k\n"));
+    assert!(!note.exists());
+    let runs = fs::read_to_string(data.join("runs")).unwrap();
+    assert_eq!(runs.trim(), "run");
+}
+
+#[test]
+fn keeps_wine_from_starting_the_game_outside_its_app() {
+    let mac = FakeMac::new();
+    let app = mac.home.join("game.app/Contents/MacOS");
+    let launcher = app.join("launcher");
+    let wine = app.join("wine");
+    let temp = mac.home.join("temp");
+    fs::create_dir(&temp).unwrap();
+    write(&wine, "wine");
+    let script = format!("export WINELOADER=\"{}\"\n", wine.display());
+    write(&launcher, &script);
+    let file = fs::metadata(&wine).unwrap();
+    let folder = temp.join(format!(
+        "winetemp-{}-4-{}-{}",
+        file.ino(),
+        file.mtime(),
+        file.mtime_nsec()
+    ));
+
+    // Bridgeplay only does this if the app holds its own copy of Wine's files
+    // and uses it.
+    symlink("/ntdll.so", app.join("ntdll.so")).unwrap();
+    block_loader_links(&launcher, &temp);
+    assert!(!folder.exists());
+    fs::remove_file(app.join("ntdll.so")).unwrap();
+    write(&app.join("ntdll.so"), "");
+    write(&launcher, "export WINELOADER=\"/elsewhere/wine\"\n");
+    block_loader_links(&launcher, &temp);
+    assert!(!folder.exists());
+
+    write(&launcher, &script);
+    let is_blocked = || {
+        let mode = fs::metadata(&folder).unwrap().permissions().mode();
+        mode & 0o777 == 0o500 && fs::read_dir(&folder).unwrap().next().is_none()
+    };
+    block_loader_links(&launcher, &temp);
+    assert!(is_blocked());
+    // Links that Wine already made are removed.
+    fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).unwrap();
+    write(&folder.join("JustCause3.exe"), "");
+    block_loader_links(&launcher, &temp);
+    assert!(is_blocked());
+
+    // A link to another folder is left alone.
+    let other = mac.home.join("other");
+    write(&other.join("file"), "");
+    fs::remove_dir(&folder).unwrap();
+    symlink(&other, &folder).unwrap();
+    block_loader_links(&launcher, &temp);
+    assert!(other.join("file").exists());
 }
 
 #[test]
@@ -1248,8 +1408,36 @@ fn uses_the_saved_command_only_if_nothing_has_changed() {
     fs::set_permissions(&run, fs::Permissions::from_mode(0o755)).unwrap();
     assert!(launch.matching(&saved).is_some());
 
-    // Bridgeplay has to do any repairs that are waiting.
     let data = mac.steam().join("steamapps/compatdata/225540");
+    // The disk's number can change when the Mac restarts, so it isn't used.
+    let disk = fs::metadata(&data).unwrap().dev();
+    assert!(!key.contains(&format!(" {disk} ")), "{key}");
+    // New Wine files matter, even in a folder with the same name.
+    fs::rename(data.join("pfx"), data.join("old")).unwrap();
+    fs::create_dir_all(data.join("pfx/drive_c/Program Files (x86)/Steam")).unwrap();
+    assert_eq!(launch.matching(&saved), None);
+    fs::remove_dir_all(data.join("pfx")).unwrap();
+    fs::rename(data.join("old"), data.join("pfx")).unwrap();
+    assert!(launch.matching(&saved).is_some());
+
+    // Bridgeplay's graphics matter, but not why it chose them, which its
+    // install check rewrites.
+    let backend = data.join("notproton-backend");
+    write(
+        &backend,
+        "d3dmetal\nauto-detected, the engine has D3DMetal\n",
+    );
+    assert_eq!(launch.matching(&saved), None);
+    let key = launch.launch_key().unwrap();
+    let saved = [key.as_bytes(), b"\0\0", command.as_bytes()].concat();
+    write(&backend, "d3dmetal\ncarried over from the last launch\n");
+    assert!(launch.matching(&saved).is_some());
+    write(&backend, "dxmt\ncarried over from the last launch\n");
+    assert_eq!(launch.matching(&saved), None);
+    write(&backend, "d3dmetal\n");
+    assert!(launch.matching(&saved).is_some());
+
+    // Bridgeplay has to do any repairs that are waiting.
     write(&data.join("notproton-rebuild"), "");
     assert_eq!(launch.matching(&saved), None);
     fs::remove_file(data.join("notproton-rebuild")).unwrap();
