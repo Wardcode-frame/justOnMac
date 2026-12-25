@@ -11,9 +11,9 @@ opening on our M5 Pro with a 120 Hz display, the only refresh rate we measured:
 | | v0.4.1 | v0.4.2 |
 |---|---|---|
 | Time for a frame to reach the screen, typical | 32.8 ms | **7.1 ms** |
-| Repeated frames, per minute | **0.1** | 2.6 |
-| 1% low FPS, on the screen | **119.6** | 115.0 |
-| 0.1% low FPS, on the screen | **116.4** | 83.8 |
+| Repeated frames, per minute | **0.2** | 2.6 |
+| 1% low FPS, on the screen | **118.3** | 114.8 |
+| 0.1% low FPS, on the screen | **105.1** | 83.0 |
 | Average FPS | 120.0 | 119.9 |
 
 To turn the limit off, add `BRIDGEPLAY_FPS_LIMIT_OFF=1 %command%` to the game's
