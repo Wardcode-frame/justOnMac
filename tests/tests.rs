@@ -1726,6 +1726,36 @@ fn paces_frames_to_the_display_unless_the_user_chose_a_limit() {
     assert_eq!(limit(other), (None, None));
 }
 
+/// Runs the pacer's own code with a simulated game, display and clock. The
+/// scenarios are in pacer.m, next to this file.
+#[test]
+fn paces_a_simulated_game() {
+    let mac = FakeMac::new();
+    let program = mac.home.join("pacer-test");
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("../tests/pacer.m");
+    let built = Command::new("/usr/bin/xcrun")
+        .args(["clang", "-O2", "-Wall", "-lobjc"])
+        .args(["-framework", "CoreFoundation"])
+        .args(["-framework", "CoreGraphics", "-o"])
+        .args([&program, &source])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let run = Command::new(&program)
+        .env_remove("JUSTONMAC_PACE_FPS")
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+}
+
 #[test]
 fn bridgeplays_frame_limit_keeps_the_users_choice() {
     let mac = FakeMac::new();

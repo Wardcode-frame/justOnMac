@@ -1,11 +1,19 @@
-// The frame pacer: holds the game to its display's refresh rate without
-// turning on display sync (VSync).
+// The frame pacer: holds the game to its display's refresh rate with display
+// sync (VSync) on, but without the queue of waiting frames that VSync builds.
 //
-// Bridgeplay's own frame limit turns display sync on, so a frame that's even
-// slightly late waits for the next refresh: at 120 Hz, a 9 ms frame shows as a
-// 16.7 ms one. This waits for each frame's slot before the game asks for its
-// next drawable instead. A late frame shows as soon as it's ready, and the
-// next frame keeps its slot, so the average stays at the refresh rate.
+// With display sync on and nothing else, a game a little faster than the
+// display fills every drawable, and each frame waits behind the others: about
+// 33 ms from the end of a frame to the screen. Bridgeplay's own frame limit
+// waits at the wrong moment and keeps that queue. With display sync off, a
+// frame shows as soon as it's ready, but the picture can tear.
+//
+// This keeps display sync on and starts each frame's last step a set time,
+// the lead, before the refresh it's meant for. When each frame reached the
+// screen (presentedTime) says where the refreshes are and how long the lead
+// should be: a frame that misses its refresh makes it longer, and every 2000
+// frames make it shorter, so it settles where about one frame in 2000 misses.
+// If frames queue up behind a late one anyway, one slot is left empty so the
+// queue can empty.
 //
 // The launcher adds this to the game's process through Bridgeplay, which loads
 // STEAM_DYLD_INSERT_LIBRARIES after its own overlay. JUSTONMAC_PACE_FPS sets a
@@ -25,11 +33,12 @@
 #import <stdlib.h>
 
 static id (*next_drawable)(id, SEL);
+static void (*set_display_sync)(id, SEL, BOOL);
 static mach_timebase_info_data_t timebase;
 static os_unfair_lock lock = OS_UNFAIR_LOCK_INIT;
 static const void *paced_layer;
 static double paced_area;
-static uint64_t paced_last, next_slot, screen_asked;
+static uint64_t paced_last, last_slot, screen_asked;
 static double fixed_fps, logged_hz;
 // The refresh rate of the display the game's window is on, read on the main
 // thread. 0 until it's known.
@@ -40,6 +49,19 @@ static _Atomic int screen_pending;
 // turned off again.
 static _Atomic int bridgeplay_limits;
 static void (*bridgeplay_probe)(int *, double *, int *, int *);
+
+// What the screen said. All times are mach_absolute_time ticks.
+// last_refresh: the latest refresh a frame was shown at.
+// lead: how long before its refresh a frame's last step starts.
+// generation: bumped when the window or the rate changes, so that word of
+// frames from before doesn't count.
+static uint64_t last_refresh, lead, lead_min, lead_max, step, interval;
+static uint64_t generation, frame_seq, newest_seen, settle_until;
+static uint64_t shown_count;
+static unsigned late_run;
+static bool last_missed, skip_slot, owns_sync;
+// What the game last asked for, to give back when the pacer lets go.
+static int game_sync = -1;
 
 static uint64_t ticks(double seconds)
 {
@@ -132,13 +154,92 @@ static bool bridgeplay_limit_on(void)
 	return true;
 }
 
+// A frame reached the screen at shown (seconds, 0 if it never did). refresh is
+// the refresh it was meant for, and counts says it started before that
+// refresh. This is called on a Metal thread.
+static void frame_shown(uint64_t gen, uint64_t seq, uint64_t refresh, bool counts, double shown)
+{
+	if (shown <= 0)
+		return;
+	uint64_t at = ticks(shown);
+	os_unfair_lock_lock(&lock);
+	if (gen != generation || seq < newest_seen || seq < settle_until) {
+		os_unfair_lock_unlock(&lock);
+		return;
+	}
+	newest_seen = seq + 1;
+	if (at > last_refresh)
+		last_refresh = at;
+	// Before the refreshes were known, a frame had no refresh to make.
+	if (refresh == 0) {
+		os_unfair_lock_unlock(&lock);
+		return;
+	}
+	bool missed = at > refresh + interval / 2;
+	// A frame that started in time but missed its refresh means the next one
+	// should start earlier, unless it only waited behind the frame before it,
+	// which missed. Every 2000 frames, they start a little later, so the lead
+	// settles where about one frame in 2000 misses.
+	if (missed && counts && !last_missed)
+		lead = lead + step < lead_max ? lead + step : lead_max;
+	if (++shown_count % 2000 == 0)
+		lead = lead > lead_min + step ? lead - step : lead_min;
+	last_missed = missed;
+	// Frames still showing late half a second on are queued behind each
+	// other, a refresh or more from the screen. One slot left empty lets the
+	// queue empty.
+	late_run = missed ? late_run + 1 : 0;
+	if (late_run >= 60) {
+		late_run = 0;
+		skip_slot = true;
+	}
+	os_unfair_lock_unlock(&lock);
+}
+
+// Forgets what the screen said, for a new window or rate.
+static void start_over(void)
+{
+	generation++;
+	last_slot = last_refresh = 0;
+	newest_seen = settle_until = 0;
+	late_run = 0;
+	last_missed = skip_slot = false;
+	lead = 0;
+}
+
+// The next slot at or after floor, lead before a refresh.
+static uint64_t next_slot_after(uint64_t floor)
+{
+	uint64_t base = last_refresh - lead;
+	int64_t gap = (int64_t)(floor - base);
+	int64_t slots = gap >= 0 ? (gap + (int64_t)interval - 1) / (int64_t)interval : -(-gap / (int64_t)interval);
+	return base + (uint64_t)(slots * (int64_t)interval);
+}
+
 static id paced_next_drawable(id layer, SEL selector)
 {
-	if (bridgeplay_limit_on())
+	if (bridgeplay_limit_on()) {
+		// Bridgeplay's limit took over: give the game's sync setting back,
+		// so that Bridgeplay sees what the game asked for, not the pacer.
+		int give_back = -1;
+		os_unfair_lock_lock(&lock);
+		if (owns_sync && (const void *)layer == paced_layer) {
+			owns_sync = false;
+			give_back = game_sync;
+		}
+		os_unfair_lock_unlock(&lock);
+		if (give_back >= 0)
+			set_display_sync(layer, sel_registerName("setDisplaySyncEnabled:"), give_back);
 		return next_drawable(layer, selector);
-	uint64_t now = mach_absolute_time(), target = 0;
+	}
+	uint64_t target = 0, refresh = 0, gen = 0, seq = 0;
 	double area = drawable_area(layer);
+	bool paced = false, counts = false, log_rate = false;
+	int give_back = -1;
 	os_unfair_lock_lock(&lock);
+	// Read under the lock, so that it's never before a time another thread
+	// stored.
+	uint64_t now = mach_absolute_time();
 	// One window: the largest that's drawing. A launcher or a splash that's
 	// drawing at the same time isn't paced.
 	if ((const void *)layer != paced_layer && paced_layer != NULL && now - paced_last < ticks(1.0) &&
@@ -148,7 +249,10 @@ static id paced_next_drawable(id layer, SEL selector)
 	}
 	if ((const void *)layer != paced_layer) {
 		paced_layer = (const void *)layer;
-		next_slot = 0;
+		owns_sync = false;
+		game_sync = -1;
+		screen_asked = 0;
+		start_over();
 	}
 	paced_area = area;
 	paced_last = now;
@@ -160,23 +264,90 @@ static id paced_next_drawable(id layer, SEL selector)
 	}
 	double hz = fixed_fps > 0 ? fixed_fps : atomic_load(&display_hz);
 	if (hz >= 24 && hz <= 500) {
-		uint64_t interval = ticks(1.0 / hz);
-		// The first frame, or more than a slot behind, such as after loading:
-		// start again, rather than letting frames through back to back.
-		if (next_slot == 0 || now > next_slot + interval)
-			next_slot = now;
-		target = next_slot;
-		next_slot += interval;
+		paced = owns_sync = true;
 		if (hz != logged_hz) {
 			logged_hz = hz;
-			fprintf(stderr, "justonmac pacer: pacing at %.2f Hz\n", hz);
+			log_rate = true;
+			start_over();
+			interval = ticks(1.0 / hz);
 		}
+		if (lead == 0) {
+			lead = interval / 2;
+			lead_min = ticks(0.0015);
+			// With a longer lead, two frames are on their way while a third
+			// is on the screen, and the game waits for a drawable.
+			lead_max = interval;
+		}
+		// The refreshes are only known from frames shown in the last quarter
+		// second, and only matter at the display's own rate.
+		// A refresh can be reported a little ahead of now.
+		bool known = fixed_fps <= 0 && last_refresh != 0 && last_refresh < now + interval &&
+			     (int64_t)(now - last_refresh) < (int64_t)ticks(0.25);
+		if (!known) {
+			// Slots just follow on.
+			target = last_slot && now <= last_slot + interval ? last_slot + interval : now;
+		} else {
+			// One frame a slot. A frame that's a little late still takes the
+			// slot it was late for, and a later one goes straight away.
+			uint64_t floor = last_slot ? last_slot + interval / 2 : now - interval;
+			if (skip_slot) {
+				skip_slot = last_missed = false;
+				late_run = 0;
+				floor += interval;
+				settle_until = frame_seq;
+			}
+			uint64_t late_ok = lead / 2 < interval / 4 ? lead / 2 : interval / 4;
+			target = next_slot_after(floor);
+			if (target + late_ok < now) {
+				target = next_slot_after(now);
+				if (target > now)
+					target -= interval;
+			}
+			refresh = target + lead;
+			counts = now < refresh;
+		}
+		last_slot = target;
+		gen = generation;
+		seq = frame_seq++;
+	} else if (owns_sync) {
+		owns_sync = false;
+		give_back = game_sync;
 	}
 	os_unfair_lock_unlock(&lock);
+	if (log_rate)
+		fprintf(stderr, "justonmac pacer: pacing at %.2f Hz\n", hz);
+	SEL sync = sel_registerName("setDisplaySyncEnabled:");
+	if (give_back >= 0)
+		set_display_sync(layer, sync, give_back);
+	else if (paced && !((BOOL (*)(id, SEL))objc_msgSend)(layer, sel_registerName("displaySyncEnabled")))
+		set_display_sync(layer, sync, YES);
 	// A signal can end the wait early.
 	while (target > mach_absolute_time() && mach_wait_until(target) == KERN_ABORTED)
 		;
-	return next_drawable(layer, selector);
+	id drawable = next_drawable(layer, selector);
+	SEL handler = sel_registerName("addPresentedHandler:");
+	if (paced && drawable != nil && class_respondsToSelector(object_getClass(drawable), handler)) {
+		void (^shown)(id) = ^(id presented) {
+			frame_shown(gen, seq, refresh, counts,
+				    ((double (*)(id, SEL))objc_msgSend)(presented, sel_registerName("presentedTime")));
+		};
+		((void (*)(id, SEL, id))objc_msgSend)(drawable, handler, shown);
+	}
+	return drawable;
+}
+
+// While the pacer paces a window, its display sync stays on: the game's own
+// setting turns it off, which would let the picture tear.
+static void paced_set_display_sync(id layer, SEL selector, BOOL on)
+{
+	os_unfair_lock_lock(&lock);
+	if ((const void *)layer == paced_layer) {
+		game_sync = on;
+		if (owns_sync && !atomic_load(&bridgeplay_limits))
+			on = YES;
+	}
+	os_unfair_lock_unlock(&lock);
+	set_display_sync(layer, selector, on);
 }
 
 __attribute__((constructor)) static void pacer_load(void)
@@ -189,12 +360,15 @@ __attribute__((constructor)) static void pacer_load(void)
 	}
 	Class layer = objc_getClass("CAMetalLayer");
 	Method method = layer ? class_getInstanceMethod(layer, sel_registerName("nextDrawable")) : NULL;
-	if (method == NULL)
+	Method sync = layer ? class_getInstanceMethod(layer, sel_registerName("setDisplaySyncEnabled:")) : NULL;
+	if (method == NULL || sync == NULL)
 		return;
 	// Nothing here talks to the window server: a process that does before
 	// Wine names it shows in the Dock and the window list under the wrong name.
 	// The rate is read on the main thread once the game draws.
 	mach_timebase_info(&timebase);
+	step = ticks(0.00025);
 	bridgeplay_probe = (void (*)(int *, double *, int *, int *))dlsym(RTLD_DEFAULT, "np_framelimit_probe");
+	set_display_sync = (void (*)(id, SEL, BOOL))method_setImplementation(sync, (IMP)paced_set_display_sync);
 	next_drawable = (id (*)(id, SEL))method_setImplementation(method, (IMP)paced_next_drawable);
 }
