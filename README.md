@@ -3,8 +3,11 @@
 Sets up the Steam version of Just Cause 3 to run on Apple Silicon Macs with
 macOS 26 or later. Then just press **Play** in Steam.
 
-**New in v0.4.1:** the game is held to your display's refresh rate, which
-cut its CPU use on our M5 Pro by about 40%. To turn the limit off, add
+**New in v0.4.2:** smoother play. The game is still held to your display's
+refresh rate, but without VSync, so a frame that runs a little late no
+longer waits for the next refresh. In the game's opening battle on our M5
+Pro, frames that missed a refresh fell by about 90%, and the 1% low FPS
+rose from about 67 to 99. To turn the limit off, add
 `BRIDGEPLAY_FPS_LIMIT_OFF=1 %command%` to the game's launch options in Steam.
 See the [release notes](https://github.com/JosiahHands/justOnMac/releases/latest).
 

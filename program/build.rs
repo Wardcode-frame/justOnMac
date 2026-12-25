@@ -11,8 +11,9 @@ fn main() {
     println!("cargo::rerun-if-changed={source}");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     let pacer = out.join("pacer.dylib");
+    // Warnings show, but don't fail the build: a newer Xcode can add some.
     let status = Command::new("/usr/bin/xcrun")
-        .args(["clang", "-O2", "-Wall", "-Werror", "-dynamiclib"])
+        .args(["clang", "-O2", "-Wall", "-dynamiclib"])
         .args([
             "-arch",
             "x86_64",
@@ -21,6 +22,8 @@ fn main() {
             "-mmacosx-version-min=12.0",
         ])
         .args([
+            "-framework",
+            "CoreFoundation",
             "-framework",
             "CoreGraphics",
             "-framework",

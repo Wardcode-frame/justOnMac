@@ -1628,7 +1628,7 @@ fn paces_frames_to_the_display_unless_the_user_chose_a_limit() {
     write(&defaults, "FPS_LIMIT=60\n");
     assert_eq!(limit(start()), (None, None));
     // Other settings in those files don't count.
-    write(&defaults, "FPS_LIMIT_SOMETHING=1\nVSYNC=1\n");
+    write(&defaults, "FPS_LIMIT_SOMETHING=1\nRETINA=1\n");
     assert_eq!(limit(start()), paced);
     fs::remove_file(&defaults).unwrap();
 
@@ -1654,7 +1654,54 @@ fn paces_frames_to_the_display_unless_the_user_chose_a_limit() {
         write(&fixes, &format!("{line}\n"));
         assert_eq!(&limit(start()), expected, "{line}");
     }
+    // In Bridgeplay's order: the game's own file wins over the global one, a
+    // later line over an earlier one, and the launch options over both.
+    write(&defaults, "FRAMEGEN=2\n");
+    write(&fixes, "FRAMEGEN=0\n");
+    assert_eq!(limit(start()), paced);
+    write(&fixes, "FRAMEGEN=0\nFRAMEGEN=3\n");
+    assert_eq!(limit(start()), display);
+    write(&fixes, "FRAMEGEN=3\nFRAMEGEN=0\n");
+    assert_eq!(limit(start()), paced);
     fs::remove_file(&fixes).unwrap();
+    let mut off = start();
+    off.env.insert("BRIDGEPLAY_FRAMEGEN".into(), "0".into());
+    assert_eq!(limit(off), paced);
+    // NOTPROTON_ wins over BRIDGEPLAY_ when both are set.
+    let mut both = start();
+    both.env.insert("BRIDGEPLAY_FRAMEGEN".into(), "2".into());
+    both.env.insert("NOTPROTON_FRAMEGEN".into(), "0".into());
+    assert_eq!(limit(both), paced);
+    fs::remove_file(&defaults).unwrap();
+
+    // VSync the user turned on keeps Bridgeplay's limit too. The launcher's
+    // own default, VSync off, is paced.
+    let mut vsync = start();
+    vsync.env.insert("BRIDGEPLAY_VSYNC".into(), "1".into());
+    assert_eq!(limit(vsync), display);
+    assert_eq!(limit(start().with_vsync_off()), paced);
+    write(&fixes, "VSYNC=1\n");
+    assert_eq!(limit(start()), display);
+    write(&fixes, "VSYNC=0\n");
+    assert_eq!(limit(start()), paced);
+    fs::remove_file(&fixes).unwrap();
+
+    // A frame limit picked in Bridgeplay's sidebar that Steam hasn't saved
+    // yet, which Bridgeplay applies at the next start.
+    let quick = mac.paths.bridgeplay_data.join("quick-settings/225540.conf");
+    for (line, expected) in [
+        ("BRIDGEPLAY_FPS_LIMIT=60", &(None, None)),
+        (" BRIDGEPLAY_FPS_LIMIT=0\r", &(None, None)),
+        ("BRIDGEPLAY_FPS_LIMIT_OFF=1", &(None, None)),
+        // Bridgeplay reads only BRIDGEPLAY_ names and valid values there.
+        ("FPS_LIMIT=60", &paced),
+        ("BRIDGEPLAY_FPS_LIMIT=5", &paced),
+        ("BRIDGEPLAY_PERF_OVERLAY=1", &paced),
+    ] {
+        write(&quick, &format!("{line}\n"));
+        assert_eq!(&limit(start()), expected, "{line}");
+    }
+    fs::remove_file(&quick).unwrap();
 
     // If the pacer can't be saved, Bridgeplay's limit is used.
     fs::remove_file(&pacer).unwrap();

@@ -129,11 +129,11 @@ impl Launch {
     /// so a frame that's slightly late waits for the next refresh: at 120 Hz, a
     /// 9 ms frame shows as a 16.7 ms one. justOnMac's frame pacer waits for
     /// each frame's slot instead, so a late frame shows as soon as it's ready.
-    /// In the opening battle, that raised the 1% low FPS from about 80 to
-    /// about 100 at the same CPU use.
+    /// In the opening battle, that cut frames that missed a refresh by about
+    /// 90% and raised the 1% low FPS from about 67 to 99, at the same CPU use.
     ///
-    /// This keeps any frame limit or frame generation the user chose for
-    /// Bridgeplay, including turning the limit off. If the pacer can't be
+    /// This keeps any frame limit, frame generation or VSync the user chose
+    /// for Bridgeplay, including turning the limit off. If the pacer can't be
     /// saved, Bridgeplay's limit is used instead.
     pub fn with_frame_pacer(mut self) -> Self {
         let limits: [Setting; 2] = [("FPS_LIMIT", is_frame_limit), ("FPS_LIMIT_OFF", is_switch)];
@@ -144,13 +144,18 @@ impl Launch {
         if !self.is_this_game() || !starts_game || self.user_chose(&limits) {
             return self;
         }
-        // Frame generation makes its own frames between the game's, so it
-        // keeps Bridgeplay's limit, as before.
-        let frame_generation = ["BRIDGEPLAY_FRAMEGEN", "NOTPROTON_FRAMEGEN"]
-            .iter()
-            .any(|name| self.var(name).is_some_and(|value| !is_off(value)))
-            || self.in_fixes(&[("FRAMEGEN", is_frame_generation)]);
-        let pacer = (!frame_generation).then(|| self.save_pacer()).flatten();
+        // Frame generation makes its own frames between the game's, and VSync
+        // the user turned on paces to the display already, so both keep
+        // Bridgeplay's limit, as before.
+        let frame_generation = self
+            .chosen_value(("FRAMEGEN", is_frame_generation_setting))
+            .is_some_and(|value| !is_off(OsStr::new(&value)));
+        let vsync = self
+            .chosen_value(("VSYNC", is_switch))
+            .is_some_and(|value| !is_off(OsStr::new(&value)));
+        let pacer = (!frame_generation && !vsync)
+            .then(|| self.save_pacer())
+            .flatten();
         let Some(pacer) = pacer else {
             return self.with_frame_limit();
         };
@@ -206,7 +211,37 @@ impl Launch {
                     .contains_key(OsStr::new(&format!("{prefix}{setting}")))
             })
         });
-        chosen || self.in_fixes(settings)
+        chosen || self.in_fixes(settings) || self.in_quick_settings(settings)
+    }
+
+    /// Whether a pick in Bridgeplay's in-game sidebar that Steam hasn't moved
+    /// to the launch options yet sets any of `settings`. Bridgeplay applies it
+    /// at the next start, and reads only these names there, with the
+    /// BRIDGEPLAY_ prefix.
+    fn in_quick_settings(&self, settings: &[Setting]) -> bool {
+        let path = self
+            .bridgeplay_data
+            .join(format!("quick-settings/{GAME_ID}.conf"));
+        fs::read_to_string(path).is_ok_and(|text| {
+            text.lines().any(|line| {
+                let Some((key, value)) = line.trim().split_once('=') else {
+                    return false;
+                };
+                let picked = [
+                    "FPS_LIMIT",
+                    "FPS_LIMIT_OFF",
+                    "PERF_OVERLAY",
+                    "SCALING_FILTER",
+                ]
+                .iter()
+                .find(|name| key.strip_prefix("BRIDGEPLAY_") == Some(**name));
+                picked.is_some_and(|name| {
+                    settings
+                        .iter()
+                        .any(|(setting, valid)| setting == name && valid(value))
+                })
+            })
+        })
     }
 
     /// Whether Bridgeplay's per-game files set any of `settings` to a value
@@ -226,6 +261,40 @@ impl Launch {
                     })
                 })
         })
+    }
+
+    /// The value Bridgeplay uses for `setting`: a launch option, NOTPROTON_
+    /// before BRIDGEPLAY_, then its per-game files.
+    fn chosen_value(&self, setting: Setting) -> Option<String> {
+        ["NOTPROTON_", "BRIDGEPLAY_"]
+            .iter()
+            .find_map(|prefix| self.var(&format!("{prefix}{}", setting.0)))
+            .map(|value| value.to_string_lossy().into_owned())
+            .or_else(|| self.fix_value(setting))
+    }
+
+    /// The value Bridgeplay's per-game files give `setting`: the last one it
+    /// accepts, in the order Bridgeplay reads them.
+    fn fix_value(&self, (setting, valid): Setting) -> Option<String> {
+        let files = [
+            ("gamefixes-default", "default.conf".to_string()),
+            ("gamefixes", "default.conf".to_string()),
+            ("gamefixes-default", format!("{GAME_ID}.conf")),
+            ("gamefixes", format!("{GAME_ID}.conf")),
+        ];
+        let mut value = None;
+        for (folder, file) in files {
+            let path = self.bridgeplay_data.join(folder).join(file);
+            let Ok(text) = fs::read_to_string(path) else {
+                continue;
+            };
+            for (key, found) in text.lines().filter_map(fix_setting) {
+                if key == setting && valid(found) {
+                    value = Some(found.to_string());
+                }
+            }
+        }
+        value
     }
 
     /// Sets Bridgeplay's `BRIDGEPLAY_<name>` for this game, unless the user
@@ -814,15 +883,17 @@ fn is_switch(value: &str) -> bool {
     matches!(value, "0" | "1")
 }
 
-/// Frame generation turned on in Bridgeplay's files: 1, 2, 3 or adaptive.
-fn is_frame_generation(value: &str) -> bool {
-    matches!(value, "1" | "2" | "3" | "adaptive")
+/// The frame generation values Bridgeplay's files accept: 0 (off), 1, 2, 3
+/// or adaptive.
+fn is_frame_generation_setting(value: &str) -> bool {
+    matches!(value, "0" | "1" | "2" | "3" | "adaptive")
 }
 
-/// Off, as Bridgeplay reads a launch option: 0, off, false or no, in any case.
+/// Off, as Bridgeplay reads a launch option: empty, 0, off, false or no, in
+/// any case.
 fn is_off(value: &OsStr) -> bool {
     let value = value.to_string_lossy().to_ascii_lowercase();
-    matches!(value.as_str(), "0" | "off" | "false" | "no")
+    matches!(value.as_str(), "" | "0" | "off" | "false" | "no")
 }
 
 /// Bridgeplay's frame limits: 0 (none), display, half, or 10 to 360 FPS.
