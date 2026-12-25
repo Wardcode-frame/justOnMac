@@ -6,17 +6,15 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{BufReader, Read};
+use std::io::Read;
 use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{self, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{env, fs, thread};
 
 use just_on_mac::launcher::{
-    Launch, block_loader_links, drew_after, environment, parse, settings_lines, tool_folder,
-    volume_id, vsync_value,
+    Launch, block_loader_links, drew_after, environment, parse, tool_folder, vsync_value,
 };
 use just_on_mac::*;
 
@@ -1213,8 +1211,6 @@ cd "$(dirname "$0")"
 echo "$1" >> asked
 case "$1" in
 -k)
-    [ ! -e fails-to-close ] || exit 1
-    [ ! -e only-says-it-closed ] || exit 0
     [ -e running ] || exit 1
     kill -INT "$(cat running)"
     while [ -e running ]; do sleep 0.01; done ;;
@@ -1304,38 +1300,11 @@ impl FakeWine {
         asked
     }
 
-    fn note(&self) -> PathBuf {
-        self.data.join("bridgeplay-warm-server")
-    }
-
-    /// What Bridgeplay would write about the server that's running, if its
-    /// install check ended `age` seconds ago.
-    fn bridgeplays_note(&self, age: u64) -> String {
-        let pfx = fs::metadata(self.data.join("pfx")).unwrap();
-        let server = fs::metadata(self.folder.join("server")).unwrap();
-        let folder = format!("servers/server-{:x}-{:x}", pfx.dev(), pfx.ino());
-        // The same command as Bridgeplay's script.
-        let socket = Command::new("/usr/bin/stat")
-            .args(["-f", "%d:%i:%B"])
-            .arg(self.folder.join(folder).join("socket"))
-            .output()
-            .unwrap();
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
-        format!(
-            "version=1\nuid={}\nbuild=winecx-11.17\narch=x86_64-unix\n\
-             server={}:{} {}:{}.{:09}\nprefix={}:{}\nmsync=1\nenv=1:2\nlen=WINEPREFIX 95\n\
-             sock={}\nended={}\n",
-            pfx.uid(),
-            server.dev(),
-            server.ino(),
-            server.size(),
-            server.mtime(),
-            server.mtime_nsec(),
-            pfx.dev(),
-            pfx.ino(),
-            String::from_utf8(socket.stdout).unwrap().trim(),
-            now.as_secs() - age
-        )
+    /// The saved command, with a script in place of Bridgeplay's app.
+    fn command_with(&self, script: &str) -> String {
+        let app = self.folder.join("app");
+        write_script(&app, script);
+        self.command.replace("/usr/bin/true", app.to_str().unwrap())
     }
 
     /// Starts the game. Returns whether it used the saved command, rather than
@@ -1346,24 +1315,10 @@ impl FakeWine {
         assert_eq!(self.start.run().unwrap(), 0);
         !self.data.join("runs").exists()
     }
-
-    /// Some Macs, such as GitHub's macOS 15 ones, don't show other programs'
-    /// environments. Bridgeplay's Wine is never closed there.
-    fn can_check_programs(&self) -> bool {
-        let pid = fs::read_to_string(self.folder.join("running")).unwrap();
-        let shown = !environment(pid.parse().unwrap()).is_empty();
-        if !shown {
-            eprintln!("This Mac doesn't show other programs' environments.");
-        }
-        shown
-    }
 }
 
 impl Drop for FakeWine {
     fn drop(&mut self) {
-        for name in ["fails-to-close", "only-says-it-closed"] {
-            let _ = fs::remove_file(self.folder.join(name));
-        }
         if self.is_running() {
             self.server("-k");
         }
@@ -1433,111 +1388,80 @@ fn starts_wine_early_only_if_the_saved_command_can_be_used() {
 }
 
 #[test]
-fn closes_only_the_wine_that_an_install_check_left_open() {
+fn closes_only_the_games_own_wine() {
+    let mac = FakeMac::new();
+    let mut wine = FakeWine::new(&mac);
+    // An install check, or another program, left this Wine open. Bridgeplay
+    // starts the game, and decides what to do with it.
+    assert!(wine.server("-p30"));
+    let note = wine.data.join("bridgeplay-warm-server");
+    write(&note, "version=1\n");
+    assert!(!wine.uses_saved_command());
+    assert_eq!(wine.asked(), "");
+    assert!(wine.is_running() && note.exists());
+    assert!(wine.server("-k"));
+
+    // The game starts its own, which is closed after it.
+    let server = wine.folder.join("server");
+    let server = server.display();
+    wine.command = wine.command_with(&format!("{server} -p30; sleep 0.5"));
+    assert!(wine.uses_saved_command());
+    assert_eq!(wine.asked(), "-p30\n-k\n");
+    assert!(!wine.is_running());
+
+    // If that one closes and another program starts Wine, it's left open.
+    let replace = format!("{server} -p30; sleep 0.5; {server} -k; {server} -p30");
+    let app = wine.folder.join("app");
+    write_script(&app, &replace);
+    assert!(wine.uses_saved_command());
+    assert_eq!(wine.asked(), "-p30\n-k\n-p30\n");
+    assert!(wine.is_running());
+}
+
+#[test]
+fn a_fast_start_that_crashes_brings_bridgeplay_back() {
     let mac = FakeMac::new();
     let wine = FakeWine::new(&mac);
-    let note = wine.note();
-    // Bridgeplay starts the game, and Wine and any note are left for it.
-    let leaves_it = |why: &str| {
-        let before = fs::read_to_string(&note).ok();
-        assert!(!wine.uses_saved_command(), "{why}");
-        assert_eq!(wine.asked(), "", "{why}");
-        assert!(wine.is_running(), "{why}");
-        assert_eq!(fs::read_to_string(&note).ok(), before, "{why}");
-    };
+    let saved = wine.start.tool.join("launch");
+    let runs = wine.data.join("runs");
+    let folder = mac.paths.bridgeplay_data.join("launchers/225540");
+    fs::create_dir_all(&folder).unwrap();
+    let log = folder.join("bridgeplay-wine.log");
+    let frame = "hook_next_drawable: drawable=yes t=99999999999999";
+    let draw = format!("echo '{frame}' > '{}'", log.display());
 
-    // The note is about a Wine that has closed since, so nothing is closed
-    // before the game. The one request is from after it.
-    assert!(wine.server("-p30"));
-    let old = wine.bridgeplays_note(2);
-    assert!(wine.server("-k"));
-    write(&note, &old);
-    assert!(wine.uses_saved_command());
-    assert_eq!(wine.asked(), "-k\n");
-    assert!(!note.exists());
-
-    // Another program has started Wine since then.
-    assert!(wine.server("-p30"));
-    write(&note, &old);
-    leaves_it("replaced");
-    fs::remove_file(&note).unwrap();
-    leaves_it("no note");
-
-    let current = wine.bridgeplays_note(2);
-    write(&note, "version=1\n");
-    leaves_it("incomplete");
-    // Every part has to match, once.
-    for name in [
-        "version", "uid", "build", "arch", "server", "prefix", "sock", "ended",
-    ] {
-        let line = current
-            .lines()
-            .find(|line| line.starts_with(&format!("{name}=")))
-            .unwrap();
-        write(&note, &current.replace(line, &format!("{name}=0")));
-        leaves_it(name);
-        write(&note, &current.replace(&format!("{line}\n"), ""));
-        leaves_it(name);
-        write(&note, &format!("{current}{line}\n"));
-        leaves_it(name);
-    }
-    // It would have closed by now, unless another program is using it.
-    write(&note, &wine.bridgeplays_note(31));
-    leaves_it("old");
-    let other = mac.home.join("note");
-    write(&other, &current);
-    fs::remove_file(&note).unwrap();
-    symlink(&other, &note).unwrap();
-    leaves_it("a link");
-    fs::remove_file(&note).unwrap();
-
-    if !wine.can_check_programs() {
-        write(&note, &wine.bridgeplays_note(2));
-        leaves_it("hidden programs");
-        return;
+    // It draws, then crashes, every time. Bridgeplay's own record still says
+    // that its last launch ended well.
+    let crash = wine.command_with(&format!("{draw}; exit 139"));
+    for _ in 0..3 {
+        save_command(&wine.start, &crash);
+        let _ = fs::remove_file(&runs);
+        assert_eq!(wine.start.run().unwrap(), 139);
+        assert!(!runs.exists() && !saved.exists());
+        assert_eq!(wine.start.run().unwrap(), 0);
+        assert!(runs.exists());
     }
 
-    // Another program is using it. macOS hides its own programs' details, so
-    // this is a copy.
-    let program = mac.home.join("bash");
-    fs::copy("/bin/bash", &program).unwrap();
-    let signed = Command::new("/usr/bin/codesign")
-        .args(["--force", "--sign", "-"])
-        .arg(&program)
-        .output()
-        .unwrap();
-    assert!(signed.status.success());
-    let pfx = wine.data.join("pfx");
-    let mut busy = Command::new(&program)
-        .args(["-c", "read line"])
-        .env("WINEPREFIX", &pfx)
-        .stdin(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let wanted = [b"WINEPREFIX=", pfx.as_os_str().as_encoded_bytes()].concat();
-    while !environment(busy.id() as i32).contains(&wanted) {
-        thread::sleep(Duration::from_millis(10));
-    }
-    write(&note, &wine.bridgeplays_note(2));
-    leaves_it("busy");
-    busy.kill().unwrap();
-    busy.wait().unwrap();
-
-    // If Wine doesn't close, Bridgeplay still needs the note.
-    for problem in ["fails-to-close", "only-says-it-closed"] {
-        write(&wine.folder.join(problem), "");
-        write(&note, &wine.bridgeplays_note(2));
-        assert!(!wine.uses_saved_command(), "{problem}");
-        assert_eq!(wine.asked(), "-k\n", "{problem}");
-        assert!(wine.is_running() && note.exists(), "{problem}");
-        fs::remove_file(wine.folder.join(problem)).unwrap();
+    // A game that ends without an error can start this way again.
+    fs::remove_file(&runs).unwrap();
+    save_command(&wine.start, &wine.command_with(&draw));
+    for _ in 0..2 {
+        assert_eq!(wine.start.run().unwrap(), 0);
+        assert!(!runs.exists() && saved.exists());
     }
 
-    // Otherwise it's closed first, and then again after the game.
-    write(&note, &wine.bridgeplays_note(2));
-    assert!(wine.uses_saved_command());
-    assert_eq!(wine.asked(), "-k\n-k\n");
-    assert!(!wine.is_running() && !note.exists());
+    // Once the launcher sees that the game has gone, it closes Wine. How that
+    // ends says nothing about the game. Some Macs, such as GitHub's macOS 15
+    // ones, don't show the game, so there the exit code is all there is.
+    let bash = visible_bash(&mac);
+    let game = format!(
+        r"{draw}; (exec -a 'C:\games\JustCause3.exe' '{}' -c 'sleep 2; exit 139'); sleep 1; exit 0",
+        bash.display()
+    );
+    save_command(&wine.start, &wine.command_with(&game));
+    assert_eq!(wine.start.run().unwrap(), 0);
+    let steps = fs::read_to_string(wine.data.join("justonmac-launch.log")).unwrap();
+    assert_eq!(saved.exists(), !steps.contains("game quit"), "{steps}");
 }
 
 #[test]
@@ -1613,6 +1537,8 @@ fn an_updated_runner_needs_bridgeplay() {
         engine.join("lib/notproton-backends/nvapi-shim/x86_64-windows/nvapi64.dll"),
         engine.join("lib/wine/x86_64-windows/winemetal.dll"),
         engine.join("lib/wine/x86_64-windows/dxgi.dll"),
+        engine.join("lib/wine/x86_64-windows/version.dll"),
+        engine.join("lib/notproton-backends/int2e-shim/x86_64-windows/version.dll"),
         engine.join("share/wine/wine.inf"),
         ntdll.clone(),
     ];
@@ -1628,7 +1554,11 @@ fn an_updated_runner_needs_bridgeplay() {
     for source in &sources {
         let saved = save_command(&wine.start, &wine.command);
         assert!(wine.start.matching(&saved).is_some());
-        change_in_place(source);
+        if source == &sources[3] {
+            write(source, &large.to_uppercase());
+        } else {
+            change_in_place(source);
+        }
         assert_eq!(wine.start.matching(&saved), None, "{}", source.display());
     }
     // A new file in the bridge, graphics or Wine matters too.
@@ -1641,6 +1571,19 @@ fn an_updated_runner_needs_bridgeplay() {
         write(&file, "");
         assert_eq!(wine.start.matching(&saved), None, "{}", file.display());
     }
+
+    // Files for Wine's ARM version aren't used. macOS can also update when a
+    // file's details last changed, without changing the file.
+    let saved = save_command(&wine.start, &wine.command);
+    write(&support.join("bridge/aarch64-unix/lsteamclient.so"), "");
+    let changed = |path: &Path| {
+        let file = fs::metadata(path).unwrap();
+        (file.ctime(), file.ctime_nsec())
+    };
+    let before = changed(&sources[3]);
+    fs::hard_link(&sources[3], mac.home.join("another-name")).unwrap();
+    assert_ne!(changed(&sources[3]), before);
+    assert!(wine.start.matching(&saved).is_some());
 
     // Each launch can link to this file again, which doesn't change it.
     let saved = save_command(&wine.start, &wine.command);
@@ -1740,29 +1683,20 @@ fn restored_or_unfinished_wine_files_need_bridgeplay() {
     let (start, data) = (&wine.start, &wine.data);
     let pfx = data.join("pfx");
     write(&pfx.join(".update-timestamp"), "2\n");
+    let windows = pfx.join("drive_c/windows");
+    let repaired = [
+        "syswow64/lsteamclient.dll",
+        "syswow64/Steam.dll",
+        "syswow64/winemetal.dll",
+        "system32/winemetal.dll",
+        "system32/version.dll",
+    ]
+    .map(|name| windows.join(name));
+    for file in &repaired {
+        write(file, "from Bridgeplay");
+    }
     let saved = save_command(start, &wine.command);
     assert!(start.matching(&saved).is_some());
-
-    // A copy of a volume keeps each folder's number and dates, but has its own
-    // ID. macOS gives the same ID as `diskutil`.
-    let id = volume_id(&pfx).unwrap();
-    let device = Command::new("/usr/bin/stat")
-        .args(["-f", "%Sd"])
-        .arg(&pfx)
-        .output()
-        .unwrap();
-    let info = Command::new("/usr/sbin/diskutil")
-        .args(["info", String::from_utf8(device.stdout).unwrap().trim()])
-        .output()
-        .unwrap();
-    let info = String::from_utf8(info.stdout).unwrap();
-    let info = info.replace('-', "").to_lowercase();
-    assert!(info.contains(&id), "{id} {info}");
-    assert_eq!(volume_id(Path::new("/dev")), None);
-    let text = String::from_utf8(saved.clone()).unwrap();
-    let copied = text.replace(&id, &"0".repeat(id.len()));
-    assert_ne!(copied, text);
-    assert_eq!(start.matching(copied.as_bytes()), None);
 
     // Older files put back in the same folder keep its number and dates.
     let folder = fs::metadata(&pfx).unwrap().ino();
@@ -1777,7 +1711,11 @@ fn restored_or_unfinished_wine_files_need_bridgeplay() {
         assert!(start.matching(&saved).is_some(), "{}", path.display());
     };
     restore(&pfx.join(".update-timestamp"), Some("1\n"));
-    let windows = pfx.join("drive_c/windows");
+    // Bridgeplay repairs these at each of its own launches.
+    for file in &repaired {
+        restore(file, Some("from the game"));
+        restore(file, None);
+    }
     restore(&windows.join("system32/user32.dll"), None);
     restore(&windows.join("syswow64/ws2_32.dll"), None);
     for name in ["system.reg", "user.reg", "userdef.reg"] {
@@ -1952,6 +1890,16 @@ fn uses_the_saved_command_only_if_nothing_has_changed() {
     // These are different each time, and always come from Steam.
     launch.env.insert("SteamUser".into(), "another".into());
     assert!(launch.matching(&saved).is_some());
+
+    // Steam sometimes leaves this out. The game's own folder says if it moved.
+    launch
+        .env
+        .insert("STEAM_COMPAT_LIBRARY_PATHS".into(), "/games".into());
+    assert!(launch.matching(&saved).is_some());
+    let install = OsString::from("STEAM_COMPAT_INSTALL_PATH");
+    launch.env.insert(install.clone(), "/games/JC3".into());
+    assert_eq!(launch.matching(&saved), None);
+    launch.env.remove(&install);
 
     launch.env.insert("BRIDGEPLAY_BENCH".into(), "1".into());
     assert_eq!(launch.matching(&saved), None);
@@ -2291,20 +2239,24 @@ fn installer_changes_nothing_if_macos_is_too_old() {
     }
 }
 
-#[test]
-fn reads_another_programs_wine_prefix() {
-    // macOS hides its own programs' details, but not other programs', such as
-    // Wine. A copy signed like Wine works the same way.
-    let mac = FakeMac::new();
-    let sleep = mac.home.join("bash");
-    fs::copy("/bin/bash", &sleep).unwrap();
+/// macOS hides its own programs' details, but not other programs', such as
+/// Wine. A copy signed like Wine works the same way.
+fn visible_bash(mac: &FakeMac) -> PathBuf {
+    let bash = mac.home.join("bash");
+    fs::copy("/bin/bash", &bash).unwrap();
     let signed = Command::new("/usr/bin/codesign")
         .args(["--force", "--sign", "-"])
-        .arg(&sleep)
+        .arg(&bash)
         .output()
         .unwrap();
     assert!(signed.status.success());
-    let mut child = Command::new(&sleep)
+    bash
+}
+
+#[test]
+fn reads_another_programs_wine_prefix() {
+    let mac = FakeMac::new();
+    let mut child = Command::new(visible_bash(&mac))
         .args(["-c", "sleep 5", "WINEPREFIX=/games/two/pfx"])
         .env("WINEPREFIX", "/games/one/pfx")
         .spawn()
@@ -2407,6 +2359,8 @@ fn paces_frames_to_the_display_unless_the_user_chose_a_limit() {
         "FPS_LIMIT=360",
         "  FPS_LIMIT_OFF=1\r",
         "BRIDGEPLAY_FPS_LIMIT_OFF=0",
+        // Bridgeplay's shell drops the rest of a line after a NUL.
+        "\x0b FPS_LIMIT=60 \0 junk",
     ] {
         write(&fixes, &format!("RETINA=1\n{line}\n"));
         assert_eq!(limit(start()), (None, None), "{line}");
@@ -2423,6 +2377,7 @@ fn paces_frames_to_the_display_unless_the_user_chose_a_limit() {
         "FPS_LIMIT=060",
         "FPS_LIMIT=\"60\"",
         "FPS_LIMIT_OFF=yes",
+        "\0FPS_LIMIT=60",
     ] {
         write(&fixes, &format!("RETINA=1\n{line}\n"));
         assert_eq!(limit(start()), paced, "{line}");
@@ -2541,11 +2496,12 @@ fn paces_frames_to_the_display_unless_the_user_chose_a_limit() {
     fs::write(&linked, b"# caf\xe9\nFPS_LIMIT=60\n").unwrap();
     symlink(&linked, &fixes).unwrap();
     assert_eq!(limit(start()), (None, None));
-    // It only checks the link's own size, so it reads all of a larger file.
-    let filler = "x".repeat(8 * 1024 * 1024);
+    // It only checks the link's own size, so it reads larger files too. The
+    // launcher stops after 1 MiB.
+    let filler = "x".repeat(512 * 1024);
     write(&linked, &format!("{filler}\nFPS_LIMIT=60\n{filler}\n"));
     assert_eq!(limit(start()), (None, None));
-    write(&linked, &format!("{filler}FPS_LIMIT=60\n{filler}\n"));
+    write(&linked, &format!("{filler}{filler}\nFPS_LIMIT=60\n"));
     assert_eq!(limit(start()), paced);
     fs::remove_file(&fixes).unwrap();
     // It ignores files it can't read, whatever they say.
@@ -2677,42 +2633,6 @@ fn bridgeplay_gets_the_users_settings_unchanged() {
         passed.sort_unstable();
         assert_eq!(passed, expected);
     }
-}
-
-#[test]
-fn reads_settings_files_a_line_at_a_time() {
-    let read = |text: &[u8]| {
-        let mut lines = Vec::new();
-        // A tiny buffer, so lines are split across reads.
-        settings_lines(BufReader::with_capacity(3, text), |line| {
-            lines.push(line.to_string());
-        });
-        lines
-    };
-    assert_eq!(read(b""), [""; 0]);
-    assert_eq!(
-        read(b"A=1\n\n \t\n\x0b B=2 3 \r\nC=4"),
-        ["A=1", "B=2 3", "C=4"]
-    );
-    // Bridgeplay's shell drops the rest of a line after a NUL.
-    assert_eq!(read(b"A=1\0 junk\n\0B=2\nC=3"), ["A=1", "C=3"]);
-    assert_eq!(read(b"A=\xe9\nB=2"), ["A=\u{fffd}", "B=2"]);
-    // Lines that are too long are skipped. Spaces around a line don't count.
-    let long = "x".repeat(4096);
-    let spaces = " ".repeat(10_000);
-    assert_eq!(read(format!("{long}\nA=1").as_bytes()), [&long, "A=1"]);
-    assert_eq!(read(format!("{long}x\nA=1").as_bytes()), ["A=1"]);
-    let padded = format!("{spaces}A=1{spaces}\nA=1{spaces}2\nB=2");
-    assert_eq!(read(padded.as_bytes()), ["A=1", "B=2"]);
-
-    // A line that never ends is read without keeping it.
-    let endless = std::io::repeat(b'x').take(64 * 1024 * 1024);
-    let end = &b"\nA=1\n"[..];
-    let mut lines = Vec::new();
-    settings_lines(BufReader::new(endless.chain(end)), |line| {
-        lines.push(line.to_string());
-    });
-    assert_eq!(lines, ["A=1"]);
 }
 
 /// Runs the pacer's own code with a simulated game, display and clock. The
