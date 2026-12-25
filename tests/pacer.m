@@ -105,6 +105,9 @@ static struct {
 	bool silent;
 	// How far ahead of the clock the times it gives are.
 	int64_t ahead;
+	// Every so many waits, one ends this much late.
+	int late_every;
+	int64_t late_by;
 	bool loaded, could_tear;
 } sim;
 
@@ -227,7 +230,8 @@ static kern_return_t sim_wait_until(uint64_t target)
 		run_until(sim.now + wait / 2);
 		return KERN_ABORTED;
 	}
-	run_until(end + between(0, MS / 20));
+	bool late = sim.late_every && sim.waits % sim.late_every == 0;
+	run_until(end + (late ? sim.late_by : between(0, MS / 20)));
 	return KERN_SUCCESS;
 }
 
@@ -364,6 +368,7 @@ typedef struct {
 	int longest_queue;	// The most frames in a row that took over 1.5 refreshes.
 	int over;		// How many took that long.
 	int count;
+	int repeats;		// Refreshes that showed the frame before again.
 } Result;
 
 // How the frames from first on went. The last few haven't been shown yet.
@@ -381,6 +386,9 @@ static Result measure(Layer *layer, int first)
 		result.over += wait > 1.5;
 		result.longest_queue = run > result.longest_queue ? run : result.longest_queue;
 		result.count++;
+		if (i > first)
+			result.repeats +=
+				(int)((frame->shown - layer->frames[last].shown + sim.period / 2) / sim.period) - 1;
 		last = i;
 	}
 	result.fps = (last - first) * 1e9 / (double)(layer->frames[last].shown - layer->frames[first].shown);
@@ -388,12 +396,19 @@ static Result measure(Layer *layer, int first)
 	return result;
 }
 
+static double latency(Result r)
+{
+	return r.mean * (double)sim.period / 1e6;
+}
+
 static Result measured(const char *what, Layer *layer, int first)
 {
 	Result r = measure(layer, first);
 	if (getenv("PACER_VERBOSE"))
-		printf("    %-22s %6.2f fps, to the screen: mean %.2f, worst %.2f, longest queue %d, lead %.2f ms\n", what,
-		       r.fps, r.mean, r.worst, r.longest_queue, (double)lead * timebase.numer / timebase.denom / 1e6);
+		printf("    %-22s %6.2f fps, to the screen: mean %.2f, worst %.2f, longest queue %d, lead %.2f ms, "
+		       "latency %.2f ms, repeats %d\n",
+		       what, r.fps, r.mean, r.worst, r.longest_queue,
+		       (double)lead * timebase.numer / timebase.denom / 1e6, latency(r), r.repeats);
 	return r;
 }
 
@@ -407,6 +422,9 @@ static Game game_at(double hz, double share)
 #define CHECK_FPS(r, least) CHECK((r).fps >= (least), "%.2f fps", (r).fps)
 #define CHECK_WORST(r, most) CHECK((r).worst <= (most), "%.2f refreshes", (r).worst)
 #define CHECK_MEAN(r, most) CHECK((r).mean <= (most), "%.2f refreshes", (r).mean)
+#define CHECK_REPEATS(r, most) CHECK((r).repeats <= (most), "%d repeats", (r).repeats)
+// How long frames take to reach the screen on average, in milliseconds.
+#define CHECK_LATENCY(r, most) CHECK(latency(r) <= (most), "%.2f ms", latency(r))
 #define CHECK_QUEUE(r, most) CHECK((r).longest_queue <= (most), "%d frames", (r).longest_queue)
 
 // ---- The scenarios ----
@@ -432,7 +450,8 @@ static void holds_a_fast_game_to_the_display(void)
 		play(layer, &game, 5 * SECOND);
 		Result r = measured("fast", layer, play(layer, &game, 20 * SECOND));
 		CHECK_FPS(r, rates[i] * 0.998);
-		CHECK_WORST(r, 0.8);
+		// The lead is at least 8 ms.
+		CHECK_WORST(r, rates[i] < 100 ? 0.8 : 8.1e6 / (double)sim.period);
 	}
 }
 
@@ -453,7 +472,11 @@ static void never_holds_a_slow_game_back(void)
 	Game game = game_at(120, 0.7);
 	Result r = measured("fast again", layer, play(layer, &game, 10 * SECOND));
 	CHECK_FPS(r, 119.5);
-	CHECK_WORST(r, 1.6);
+	CHECK_WORST(r, 2);
+	// The burst ends, and the queue with it.
+	r = measured("and after", layer, play(layer, &game, 10 * SECOND));
+	CHECK_WORST(r, 1);
+	CHECK_REPEATS(r, 0);
 }
 
 static void recovers_from_slow_frames(void)
@@ -466,11 +489,10 @@ static void recovers_from_slow_frames(void)
 	game.work_spike = 40 * MS;
 	Result r = measured("slow work", layer, play(layer, &game, 20 * SECOND));
 	CHECK_FPS(r, 120 * (1 - 5.0 / 240));
-	CHECK_WORST(r, 1.6);
-	CHECK_QUEUE(r, 5);
-	// Now the GPU takes too long, and frames queue up behind that one. A slot
-	// is left empty after 60 late frames, for each refresh they're behind. At
-	// most two can wait, so the queue is gone after about 120.
+	// Slow frames come more often than a burst takes to end, so one frame
+	// waits for the screen all the time.
+	CHECK_WORST(r, 2);
+	// Now the GPU takes too long.
 	game.work_spike = 0;
 	int64_t spikes[] = {14 * MS, 30 * MS};
 	for (int i = 0; i < 2; i++) {
@@ -478,7 +500,7 @@ static void recovers_from_slow_frames(void)
 		r = measured("slow last step", layer, play(layer, &game, 20 * SECOND));
 		CHECK_FPS(r, 120 * (1 - 5.0 / 240));
 		CHECK_WORST(r, 5);
-		CHECK_QUEUE(r, 130);
+		CHECK_MEAN(r, 2);
 	}
 	// A long wait, such as for a new level.
 	Game loading = {5 * SECOND, 5 * SECOND, MS, MS};
@@ -487,7 +509,10 @@ static void recovers_from_slow_frames(void)
 	play(layer, &game, SECOND);
 	r = measured("after loading", layer, play(layer, &game, 10 * SECOND));
 	CHECK_FPS(r, 119.5);
-	CHECK_WORST(r, 1.6);
+	CHECK_WORST(r, 1);
+	r = measured("and after", layer, play(layer, &game, 10 * SECOND));
+	CHECK_WORST(r, 1);
+	CHECK_REPEATS(r, 0);
 }
 
 static void forgets_late_frames_when_it_loses_the_refreshes(void)
@@ -498,9 +523,9 @@ static void forgets_late_frames_when_it_loses_the_refreshes(void)
 	// Frames queue up behind a slow one, and then the game stops for a while.
 	game.last_spike = 30 * MS;
 	game.spike_every = 240;
-	for (int i = 0; i < 500 && late_run < 30; i++)
+	for (int i = 0; i < 500 && !last_missed; i++)
 		draw(layer, &game);
-	CHECK(late_run == 30, "%u late frames", late_run);
+	CHECK(last_missed && burst_until > frame_seq, "no burst");
 	game.spike_every = 0;
 	// Word of the last frame only comes once the game is drawing again.
 	Frame *last = &layer->frames[layer->frame_count - 1];
@@ -511,10 +536,14 @@ static void forgets_late_frames_when_it_loses_the_refreshes(void)
 	uint64_t lead_before = lead, generation_before = generation;
 	draw(layer, &loading);
 	CHECK(generation == generation_before + 1, "%llu generations", generation - generation_before);
-	CHECK(late_run == 0 && !last_missed && !skip_slot, "%u late frames", late_run);
+	CHECK(burst_until == 0 && !last_missed, "still in a burst");
+	int kept = 0;
+	for (int i = 0; i < RECENT; i++)
+		kept += recent[i].refresh != 0;
+	CHECK(kept == 1, "%d frames kept, not just the new one", kept);
 	layer->on_screen->tell_at = sim.now + 1;
 	run_until(sim.now + 1);
-	CHECK(late_run == 0 && !last_missed && last_refresh == 0, "old word counted");
+	CHECK(burst_until == 0 && !last_missed && last_refresh == 0, "old word counted");
 	CHECK(lead == lead_before, "the lead changed");
 	// The refreshes are found again, and lost only once.
 	play(layer, &game, SECOND / 10);
@@ -536,15 +565,98 @@ static void learns_when_to_start(void)
 	play(layer, &game, 10 * SECOND);
 	Result r = measured("long last step", layer, play(layer, &game, 60 * SECOND));
 	CHECK_FPS(r, 119.5);
-	CHECK_MEAN(r, 0.9);
+	CHECK_MEAN(r, 1);
 	CHECK(r.over * 20 < r.count, "%d of %d frames were late", r.over, r.count);
-	// A short one. Frames start later and later, until they're only just in time.
+	// A short one. Frames start later again, but never less than 8 ms ahead.
 	game.last_low = MS / 2;
 	game.last_high = MS;
 	play(layer, &game, 400 * SECOND);
 	r = measured("short last step", layer, play(layer, &game, 20 * SECOND));
 	CHECK_FPS(r, 119.5);
-	CHECK_MEAN(r, 0.3);
+	CHECK_LATENCY(r, 8.1);
+	CHECK_REPEATS(r, 0);
+}
+
+// Frames that are late one at a time, at two display rates. The first can show
+// the frame before it again, but a burst then hides the others.
+static void hides_late_frames(void)
+{
+	const struct {
+		double hz, late, usual, burst;
+	} displays[] = {{60, 8, 8.5, 17.1}, {120, 5, 8.1, 16.5}};
+	Layer *layer = start(60);
+	for (int i = 0; i < 2; i++) {
+		double hz = displays[i].hz;
+		printf("  at %.0f Hz\n", hz);
+		set_display(hz);
+		Game game = game_at(hz, 0.7);
+		play(layer, &game, 10 * SECOND);
+		Result r = measured("steady", layer, play(layer, &game, 20 * SECOND));
+		CHECK_FPS(r, hz * 0.998);
+		CHECK_LATENCY(r, displays[i].usual);
+		CHECK_REPEATS(r, 0);
+		// Every 240 frames, one gets to its last step late.
+		game.spike_every = 240;
+		game.work_spike = (int64_t)(1e9 / hz + displays[i].late * MS);
+		r = measured("late frames", layer, play(layer, &game, 20 * SECOND));
+		CHECK_LATENCY(r, displays[i].burst);
+		CHECK_REPEATS(r, 1);
+		// Afterwards, the latency goes back down.
+		game.spike_every = 0;
+		play(layer, &game, 7 * SECOND);
+		r = measured("steady again", layer, play(layer, &game, 20 * SECOND));
+		CHECK_LATENCY(r, displays[i].usual);
+		CHECK_REPEATS(r, 0);
+	}
+}
+
+// 70 fps at 120 Hz: every frame starts at once, so none waits for longer than
+// it takes the next refresh it can make to come.
+static void shows_a_slow_games_frames_at_once(void)
+{
+	Layer *layer = start(120);
+	Game game = {(int64_t)(1e9 / 70) - MS, (int64_t)(1e9 / 70) + MS, MS, 2 * MS};
+	play(layer, &game, 5 * SECOND);
+	int first = play(layer, &game, 20 * SECOND);
+	Result r = measured("70 fps", layer, first);
+	CHECK_FPS(r, 69.5);
+	CHECK_LATENCY(r, 7);
+	CHECK_WORST(r, 1.4);
+	CHECK_QUEUE(r, 0);
+	// 50 of the 120 refreshes a second have no new frame.
+	CHECK_REPEATS(r, 1010);
+	int held = 0;
+	for (int i = first; i < layer->frame_count; i++)
+		held += layer->frames[i].begun > layer->frames[i].asked;
+	CHECK(held == 0, "%d frames were held back", held);
+}
+
+// The system can also end the pacer's own waits late. That can make the lead a
+// little longer, but frames are only far ahead of the screen in a burst.
+static void copes_with_waits_that_end_late(void)
+{
+	const struct {
+		double hz, usual;
+		int repeats;
+	} displays[] = {{60, 10.5, 15}, {120, 8.4, 0}};
+	Layer *layer = start(60);
+	for (int i = 0; i < 2; i++) {
+		double hz = displays[i].hz;
+		set_display(hz);
+		Game game = game_at(hz, 0.5);
+		play(layer, &game, 5 * SECOND);
+		sim.late_every = (int)(8 * hz);
+		sim.late_by = hz < 100 ? 7 * MS : 5 * MS;
+		Result r = measured("late waits", layer, play(layer, &game, 200 * SECOND));
+		CHECK_FPS(r, hz * 0.998);
+		CHECK_LATENCY(r, hz < 100 ? 15.5 : 12);
+		CHECK_REPEATS(r, displays[i].repeats);
+		sim.late_every = 0;
+		play(layer, &game, 7 * SECOND);
+		r = measured("after late waits", layer, play(layer, &game, 20 * SECOND));
+		CHECK_LATENCY(r, displays[i].usual);
+		CHECK_REPEATS(r, 0);
+	}
 }
 
 static void keeps_going_without_word_from_the_screen(void)
@@ -594,7 +706,7 @@ static void follows_the_window_to_other_displays(void)
 		play(layer, &game, SECOND);
 		r = measured("moved", layer, play(layer, &game, 10 * SECOND));
 		CHECK_FPS(r, rates[i] * 0.995);
-		CHECK_WORST(r, 0.8);
+		CHECK_WORST(r, 1);
 	}
 	// A display with no known rate isn't paced, and the game gets its own
 	// display sync setting back.
@@ -675,7 +787,7 @@ static void paces_only_the_largest_window(void)
 	r = measured("small again", small, play(small, &game, 5 * SECOND));
 	CHECK(paced_layer == small, "the small window isn't paced");
 	CHECK_FPS(r, 119);
-	CHECK_WORST(r, 1.6);
+	CHECK_WORST(r, 2);
 }
 
 static void holds_a_fixed_rate(void)
@@ -698,6 +810,9 @@ static const struct {
 	{"recovers from slow frames", recovers_from_slow_frames},
 	{"forgets late frames when it loses the refreshes", forgets_late_frames_when_it_loses_the_refreshes},
 	{"learns when to start", learns_when_to_start},
+	{"hides late frames", hides_late_frames},
+	{"shows a slow game's frames at once", shows_a_slow_games_frames_at_once},
+	{"copes with waits that end late", copes_with_waits_that_end_late},
 	{"keeps going without word from the screen", keeps_going_without_word_from_the_screen},
 	{"follows the window to other displays", follows_the_window_to_other_displays},
 	{"notices a new display at once", notices_a_new_display_at_once},

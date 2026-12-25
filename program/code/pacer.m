@@ -8,12 +8,20 @@
 // frame shows as soon as it's ready, but the picture can tear.
 //
 // This keeps display sync on and starts each frame's last step a set time,
-// the lead, before the refresh it's meant for. When each frame reached the
-// screen (presentedTime) says where the refreshes are and how long the lead
-// should be: a frame that misses its refresh makes it longer, and every 2000
-// frames make it shorter, so it settles where about one frame in 2000 misses.
-// If frames queue up behind a late one anyway, one slot is left empty so the
-// queue can empty.
+// the lead, before the refresh it's meant for. Each frame is meant for the
+// refresh after the one that the frame before it gets. That is worked out from
+// when frames started, and corrected once the screen says when each was shown
+// (presentedTime).
+//
+// The lead is at least 8 ms. A frame that misses its refresh makes it a little
+// longer, up to one refresh, and every 2000 frames make it a little shorter
+// again.
+//
+// After a frame that starts late or misses its refresh, the next 360 are a
+// burst: they start 17 ms ahead, or just under two refreshes if that's shorter.
+// At 120 Hz, that keeps one finished frame waiting for the screen, which hides
+// the next late one. It adds about a refresh of latency, so the lead goes back
+// to normal once 360 frames pass without trouble.
 //
 // The launcher adds this to the game's process through Bridgeplay, which loads
 // STEAM_DYLD_INSERT_LIBRARIES after its own overlay. JUSTONMAC_PACE_FPS sets a
@@ -31,6 +39,7 @@
 #import <stdbool.h>
 #import <stdio.h>
 #import <stdlib.h>
+#import <string.h>
 
 static id (*next_drawable)(id, SEL);
 static void (*set_display_sync)(id, SEL, BOOL);
@@ -52,14 +61,24 @@ static void (*bridgeplay_probe)(int *, double *, int *, int *);
 
 // What the screen said. All times are mach_absolute_time ticks.
 // last_refresh: the latest refresh a frame was shown at.
-// lead: how long before its refresh a frame's last step starts.
+// lead: how long before its refresh a frame's last step starts, outside a burst.
 // generation: bumped when the window or the rate changes, or the refreshes are
 // lost, so that word of frames from before doesn't count.
 static uint64_t last_refresh, lead, lead_min, lead_max, step, interval;
-static uint64_t generation, frame_seq, newest_seen, settle_until;
+static uint64_t generation, frame_seq, newest_seen;
 static uint64_t shown_count;
-static unsigned late_run;
-static bool last_missed, skip_slot, owns_sync;
+static bool last_missed, owns_sync;
+// burst_until: after trouble, frames before this one start lead_burst ahead.
+// need: how long before its refresh a frame must start to make it.
+// late_max: a frame that starts later than this after its slot is trouble.
+#define BURST_FRAMES 360
+static uint64_t lead_burst, burst_until, need, late_max;
+// The latest frames: when each started, and the refresh it was or should be
+// shown at.
+#define RECENT 16
+static struct {
+	uint64_t begun, refresh;
+} recent[RECENT];
 // What the game last asked for, to give back when the pacer lets go.
 static int game_sync = -1;
 
@@ -181,29 +200,60 @@ static bool bridgeplay_limit_on(void)
 	return true;
 }
 
+// The first refresh at or after a time.
+static uint64_t refresh_after(uint64_t time)
+{
+	int64_t gap = (int64_t)(time - last_refresh);
+	int64_t count = gap >= 0 ? (gap + (int64_t)interval - 1) / (int64_t)interval : -(-gap / (int64_t)interval);
+	return last_refresh + (uint64_t)(count * (int64_t)interval);
+}
+
+// Works out again which refresh each frame from seq on gets: the first after
+// the frame before it that it started early enough for.
+static void follow(uint64_t seq)
+{
+	for (; seq < frame_seq; seq++) {
+		uint64_t soonest = recent[seq % RECENT].begun + need;
+		uint64_t before = recent[(seq + RECENT - 1) % RECENT].refresh;
+		if (before != 0 && (int64_t)(before + interval / 2 - soonest) > 0)
+			soonest = before + interval / 2;
+		recent[seq % RECENT].refresh = refresh_after(soonest);
+	}
+}
+
+static void trouble(uint64_t seq)
+{
+	if (seq + 1 + BURST_FRAMES > burst_until)
+		burst_until = seq + 1 + BURST_FRAMES;
+}
+
 // A frame reached the screen at shown (seconds, 0 if it never did). refresh is
-// the refresh it was meant for, and counts says it started before that
-// refresh. This is called on a Metal thread.
+// the refresh it was meant for, and counts says it was due to start the
+// normal lead before that, not in a burst. This is called on a Metal thread.
 static void frame_shown(uint64_t gen, uint64_t seq, uint64_t refresh, bool counts, double shown)
 {
 	if (shown <= 0)
 		return;
 	uint64_t at = ticks(shown);
 	os_unfair_lock_lock(&lock);
-	if (gen != generation || seq < newest_seen || seq < settle_until) {
+	if (gen != generation || seq < newest_seen) {
 		os_unfair_lock_unlock(&lock);
 		return;
 	}
 	newest_seen = seq + 1;
 	if (at > last_refresh)
 		last_refresh = at;
+	if (seq + RECENT > frame_seq) {
+		recent[seq % RECENT].refresh = at;
+		follow(seq + 1);
+	}
 	// Before the refreshes were known, a frame had no refresh to make.
 	if (refresh == 0) {
 		os_unfair_lock_unlock(&lock);
 		return;
 	}
 	bool missed = at > refresh + interval / 2;
-	// A frame that started in time but missed its refresh means the next one
+	// A frame outside a burst that missed its refresh means the next one
 	// should start earlier, unless it only waited behind the frame before it,
 	// which missed. Every 2000 frames, they start a little later, so the lead
 	// settles where about one frame in 2000 misses.
@@ -212,26 +262,20 @@ static void frame_shown(uint64_t gen, uint64_t seq, uint64_t refresh, bool count
 	if (++shown_count % 2000 == 0)
 		lead = lead > lead_min + step ? lead - step : lead_min;
 	last_missed = missed;
-	// Frames still showing late half a second on are queued behind each
-	// other, a refresh or more from the screen. One slot left empty lets the
-	// queue empty.
-	late_run = missed ? late_run + 1 : 0;
-	if (late_run >= 60) {
-		late_run = 0;
-		skip_slot = true;
-	}
+	if (missed)
+		trouble(frame_seq);
 	os_unfair_lock_unlock(&lock);
 }
 
-// Forgets where the refreshes are and which frames missed them. The lead still
-// fits the game, so it stays.
+// Forgets where the refreshes are, which ones frames got, and any burst. The
+// lead still fits the game, so it stays.
 static void lose_refreshes(void)
 {
 	generation++;
 	last_refresh = 0;
-	newest_seen = settle_until = 0;
-	late_run = 0;
-	last_missed = skip_slot = false;
+	newest_seen = burst_until = 0;
+	last_missed = false;
+	memset(recent, 0, sizeof(recent));
 }
 
 // Forgets everything the screen said, for a new window or rate.
@@ -240,15 +284,6 @@ static void start_over(void)
 	lose_refreshes();
 	last_slot = 0;
 	lead = 0;
-}
-
-// The next slot at or after floor, lead before a refresh.
-static uint64_t next_slot_after(uint64_t floor)
-{
-	uint64_t base = last_refresh - lead;
-	int64_t gap = (int64_t)(floor - base);
-	int64_t slots = gap >= 0 ? (gap + (int64_t)interval - 1) / (int64_t)interval : -(-gap / (int64_t)interval);
-	return base + (uint64_t)(slots * (int64_t)interval);
 }
 
 static id paced_next_drawable(id layer, SEL selector)
@@ -308,11 +343,16 @@ static id paced_next_drawable(id layer, SEL selector)
 			interval = ticks(1.0 / hz);
 		}
 		if (lead == 0) {
-			lead = interval / 2;
-			lead_min = ticks(0.0015);
-			// With a longer lead, two frames are on their way while a third
-			// is on the screen, and the game waits for a drawable.
-			lead_max = interval;
+			// Below two refreshes, so that with three drawables one is free.
+			lead_burst = ticks(0.017);
+			if (lead_burst > 2 * interval - step)
+				lead_burst = 2 * interval - step;
+			lead_min = ticks(0.008) < lead_burst ? ticks(0.008) : lead_burst;
+			lead_max = interval > lead_min ? interval : lead_min;
+			lead = interval / 2 > lead_min ? interval / 2 : lead_min;
+			late_max = ticks(0.0015);
+			// Only shorter for displays over about 275 Hz.
+			need = ticks(0.0055) < lead_min - late_max ? ticks(0.0055) : lead_min - late_max;
 		}
 		// The refreshes are only known from frames shown in the last quarter
 		// second, and only matter at the display's own rate.
@@ -324,28 +364,32 @@ static id paced_next_drawable(id layer, SEL selector)
 			// Slots just follow on.
 			target = last_slot && now <= last_slot + interval ? last_slot + interval : now;
 		} else {
-			// One frame a slot. A frame that's a little late still takes the
-			// slot it was late for, and a later one goes straight away.
-			uint64_t floor = last_slot ? last_slot + interval / 2 : now - interval;
-			if (skip_slot) {
-				skip_slot = last_missed = false;
-				late_run = 0;
-				floor += interval;
-				settle_until = frame_seq;
+			// One frame a refresh: each is meant for the one after the frame
+			// before it. A late frame keeps its refresh while it can still make
+			// it, and a later one takes the first it can make and goes straight
+			// away.
+			uint64_t before = recent[(frame_seq + RECENT - 1) % RECENT].refresh;
+			uint64_t soonest = refresh_after(now + need);
+			if (before != 0) {
+				refresh = refresh_after(before + interval / 2);
+				uint64_t ahead = frame_seq < burst_until ? lead_burst : lead;
+				if ((int64_t)(now - (refresh - ahead)) > (int64_t)late_max)
+					trouble(frame_seq);
 			}
-			uint64_t late_ok = lead / 2 < interval / 4 ? lead / 2 : interval / 4;
-			target = next_slot_after(floor);
-			if (target + late_ok < now) {
-				target = next_slot_after(now);
-				if (target > now)
-					target -= interval;
-			}
-			refresh = target + lead;
-			counts = now < refresh;
+			bool burst = frame_seq < burst_until;
+			bool too_late = before == 0 || (int64_t)(soonest - refresh) > (int64_t)(interval / 2);
+			if (too_late)
+				refresh = soonest;
+			target = refresh - (burst ? lead_burst : lead);
+			if (too_late && target > now)
+				target = now;
+			counts = !burst;
 		}
 		last_slot = target;
 		gen = generation;
 		seq = frame_seq++;
+		recent[seq % RECENT].begun = target > now ? target : now;
+		recent[seq % RECENT].refresh = refresh ? refresh : target + lead;
 	} else if (owns_sync) {
 		owns_sync = false;
 		give_back = game_sync;
@@ -362,6 +406,18 @@ static id paced_next_drawable(id layer, SEL selector)
 	while (target > mach_absolute_time() && mach_wait_until(target) == KERN_ABORTED)
 		;
 	id drawable = next_drawable(layer, selector);
+	if (refresh != 0) {
+		// The wait can end late, or there was no free drawable.
+		os_unfair_lock_lock(&lock);
+		uint64_t got = mach_absolute_time();
+		if (gen == generation && seq + RECENT > frame_seq) {
+			if ((int64_t)(got - target) > (int64_t)late_max)
+				trouble(seq);
+			recent[seq % RECENT].begun = got;
+			follow(seq);
+		}
+		os_unfair_lock_unlock(&lock);
+	}
 	SEL handler = sel_registerName("addPresentedHandler:");
 	if (paced && drawable != nil && class_respondsToSelector(object_getClass(drawable), handler)) {
 		void (^shown)(id) = ^(id presented) {
